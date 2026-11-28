@@ -88,6 +88,29 @@ export function hitRegion(regions, u, v, pixelWidth, pixelHeight) {
   return null;
 }
 
+/**
+ * Player-panel audio button label for the three-state cycle
+ * 音声ON → 音声3D → MUTE (head-locked stereo / screen-anchored spatial /
+ * silent). Unknown or missing modes render as 音声ON so the button never
+ * goes blank.
+ */
+export function audioModeLabel(mode) {
+  if (mode === 'muted') return '🔇 MUTE';
+  if (mode === 'spatial') return '🔊 音声3D';
+  return '🔊 音声ON';
+}
+
+/**
+ * Next mode in the cycle. When the Web Audio graph is unavailable
+ * (spatialAvailable=false) the 3D stop is skipped entirely instead of
+ * silently degrading — the button then cycles 音声ON ⇄ MUTE like before.
+ */
+export function nextAudioMode(mode, spatialAvailable) {
+  const order = spatialAvailable ? ['stereo', 'spatial', 'muted'] : ['stereo', 'muted'];
+  const at = order.indexOf(mode);
+  return order[((at < 0 ? 0 : at) + 1) % order.length];
+}
+
 // ---------------------------------------------------------------------------
 // Folder browsing — a verbatim port of the desktop app's folder model
 // (renderer/js/folder-index.js + the canonicalPath rule from

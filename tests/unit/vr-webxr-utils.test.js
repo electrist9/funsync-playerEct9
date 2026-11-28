@@ -11,6 +11,8 @@ import {
   filterVideos,
   sortVideos,
   hitRegion,
+  audioModeLabel,
+  nextAudioMode,
   canonicalPath,
   buildFolderIndex,
   descendantsOf,
@@ -215,5 +217,38 @@ describe('buildFolderIndex / descendantsOf', () => {
     expect(descendantsOf(index, 'd:/VR/japanese').map((v) => v.id).sort()).toEqual(['a', 'b']);
     expect(descendantsOf(index, 'd:/VR/japanese/studio-x').map((v) => v.id)).toEqual(['a']);
     expect(descendantsOf(index, 'z:/nowhere')).toEqual([]);
+  });
+});
+
+describe('audioModeLabel', () => {
+  it('labels the three-state audio cycle in Japanese', () => {
+    expect(audioModeLabel('stereo')).toBe('🔊 音声ON');
+    expect(audioModeLabel('spatial')).toBe('🔊 音声3D');
+    expect(audioModeLabel('muted')).toBe('🔇 MUTE');
+  });
+
+  it('falls back to 音声ON for unknown or missing modes', () => {
+    expect(audioModeLabel(undefined)).toBe('🔊 音声ON');
+    expect(audioModeLabel('nonsense')).toBe('🔊 音声ON');
+  });
+});
+
+describe('nextAudioMode', () => {
+  it('cycles stereo → spatial → muted → stereo when spatial is available', () => {
+    expect(nextAudioMode('stereo', true)).toBe('spatial');
+    expect(nextAudioMode('spatial', true)).toBe('muted');
+    expect(nextAudioMode('muted', true)).toBe('stereo');
+  });
+
+  it('skips the spatial stop when the Web Audio graph is unavailable', () => {
+    expect(nextAudioMode('stereo', false)).toBe('muted');
+    expect(nextAudioMode('muted', false)).toBe('stereo');
+    // A stale 'spatial' mode (graph failed after it was set) resumes at stereo.
+    expect(nextAudioMode('spatial', false)).toBe('muted');
+  });
+
+  it('resets unknown modes to stereo', () => {
+    expect(nextAudioMode('garbage', true)).toBe('spatial');
+    expect(nextAudioMode(undefined, false)).toBe('muted');
   });
 });

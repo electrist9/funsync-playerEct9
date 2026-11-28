@@ -14,11 +14,12 @@
  * plenty of engagement once VR was entered) and rely on play() rejecting
  * with NotAllowedError in the rare stricter case: the catch below then
  * retries muted rather than stalling on a still frame. The panel button
- * shows 🔇 ミュート whenever we ended up muted.
+ * cycles 🔊 音声ON → 🔊 音声3D → 🔇 MUTE (see the audio section below).
  */
 
 import * as THREE from '../vendor/three/three.module.js';
 import { RemoteSyncClient } from '/remote/remote-sync.js';
+import { nextAudioMode } from './util.js';
 
 export class VideoPlayer {
   /**
@@ -42,6 +43,20 @@ export class VideoPlayer {
     this.lastError = null;
     this.policyMuted = false; // set when autoplay policy forced a muted start
     this.wsConnected = false; // sync socket open (device drive also needs the desktop app)
+
+    // Audio modes (panel button cycle): 'stereo' (head-locked) →
+    // 'spatial' (3D sound anchored at the screen quad) → 'muted'.
+    // The Web Audio graph is created once at VR start (setupAudioGraph);
+    // createMediaElementSource re-routes the element's output through it
+    // PERMANENTLY, so the gain node — not video.muted — is authoritative
+    // once the graph exists. video.muted mirrors the mode anyway so the
+    // autoplay fallback in play() keeps working before the graph is up.
+    this.audioMode = 'stereo';
+    this._actx = null;
+    this._audioSource = null;
+    this._gain = null;
+    this._panner = null;
+    this._spatialBlocked = false; // graph creation failed: hide the 3D step
 
     this._onServerMessage = onServerMessage || (() => {});
     this._onKicked = onKicked || (() => {});
@@ -81,6 +96,7 @@ export class VideoPlayer {
 
   /** Start/resume. Never throws — rejections are recorded in lastError. */
   play() {
+    this._resumeCtx(); // after a re-entered VR session the context is suspended
     const p = this.video.play();
     if (p && typeof p.catch === 'function') {
       p.catch((err) => {
@@ -89,6 +105,12 @@ export class VideoPlayer {
         if (!this.video.muted) {
           this.video.muted = true;
           this.policyMuted = true; // autoplay policy blocked sound; main.js surfaces a toast
+          if (this._gain) {
+            // The graph (not video.muted) is audible output once routed —
+            // mute it too, and mirror the mode so the button shows MUTE.
+            this._gain.gain.value = 0;
+            this.audioMode = 'muted';
+          }
           const retry = this.video.play();
           if (retry && typeof retry.catch === 'function') {
             retry.catch(() => { this.lastError = '再生を再開できません'; });
@@ -108,11 +130,147 @@ export class VideoPlayer {
     else this.video.pause();
   }
 
-  /** Toggle audio; called from a controller select, which may double as activation. */
-  toggleMute() {
-    this.video.muted = !this.video.muted;
+  // -------------------------------------------------------------------------
+  // Audio modes: 音声ON (stereo, head-locked) → 音声3D (spatial, anchored
+  // at the screen quad) → MUTE.
+  //
+  // Web Audio graph (built once, at the DOM [VR を開始] click — an XR
+  // controller select is NOT reliable user activation, and a suspended
+  // AudioContext means TOTAL silence because createMediaElementSource has
+  // already cut the element's own output):
+  //
+  //   media element → gain ────────────────→ destination   ('stereo')
+  //   media element → gain → panner (HRTF) → destination   ('spatial')
+  //
+  // The graph rides the REUSED <video> element, so it survives close() and
+  // whole XR sessions; suspendAudio() only parks the context between them.
+  // -------------------------------------------------------------------------
+
+  /**
+   * Create the audio graph. Call from the DOM click that starts the XR
+   * session (user activation). Idempotent and never throws.
+   * @returns {boolean} true when spatial audio is available.
+   */
+  setupAudioGraph() {
+    if (this._actx) {
+      this._resumeCtx(); // a re-entered session left the context suspended
+      return !this._spatialBlocked;
+    }
+    try {
+      const Ctor = window.AudioContext || window.webkitAudioContext;
+      if (!Ctor) throw new Error('no AudioContext');
+      const ctx = new Ctor();
+      const source = ctx.createMediaElementSource(this.video);
+      const gain = ctx.createGain();
+      const panner = ctx.createPanner();
+      panner.panningModel = 'HRTF';
+      // Gentle distance curve: the thumbstick moves the screen between
+      // 0.5 m and 4 m — the volume must not swing with that.
+      panner.distanceModel = 'inverse';
+      panner.refDistance = 3;
+      panner.maxDistance = 50;
+      panner.rolloffFactor = 0.3;
+      gain.gain.value = this.audioMode === 'muted' ? 0 : 1;
+      source.connect(gain);
+      gain.connect(this.audioMode === 'spatial' ? panner : ctx.destination);
+      panner.connect(ctx.destination);
+      this._actx = ctx;
+      this._audioSource = source;
+      this._gain = gain;
+      this._panner = panner;
+      this._resumeCtx();
+      return true;
+    } catch {
+      this._spatialBlocked = true;
+      this._actx = null;
+      this._gain = null;
+      this._panner = null;
+      return false;
+    }
+  }
+
+  /**
+   * Apply an audio mode; returns the APPLIED mode (spatial degrades to
+   * stereo when the graph is unavailable). Never throws.
+   */
+  setAudioMode(mode) {
+    if (mode !== 'stereo' && mode !== 'spatial' && mode !== 'muted') mode = 'stereo';
+    if (mode === 'spatial' && (!this._actx || this._spatialBlocked)) mode = 'stereo';
+    this.audioMode = mode;
     this.policyMuted = false; // an explicit choice supersedes the policy hint
-    if (!this.video.muted && this.video.paused) this.play();
+    this.video.muted = mode === 'muted';
+    if (this._gain) {
+      this._gain.gain.value = mode === 'muted' ? 0 : 1;
+      try {
+        this._gain.disconnect();
+        this._gain.connect(mode === 'spatial' ? this._panner : this._actx.destination);
+      } catch { /* keep the previous routing */ }
+    }
+    if (mode !== 'muted') {
+      this._resumeCtx();
+      if (this.video.paused) this.play();
+    }
+    return mode;
+  }
+
+  /** Panel button: cycle 音声ON → 音声3D → MUTE. Returns the applied mode. */
+  cycleAudioMode() {
+    const spatialAvailable = !!this._actx && !this._spatialBlocked;
+    return this.setAudioMode(nextAudioMode(this.audioMode, spatialAvailable));
+  }
+
+  /**
+   * Per-XR-frame spatial feed while mode is 'spatial': listener = XR head
+   * pose, panner = world position of the screen quad. Positions are the
+   * AudioParam setters when present (deprecation-safe setPosition fallback
+   * for older engines). Caller passes plain vectors (no THREE dependency
+   * here) and wraps this in try/catch.
+   */
+  updateSpatialAudio(camPos, camFwd, camUp, srcPos) {
+    const ctx = this._actx;
+    if (!ctx || this.audioMode !== 'spatial') return;
+    const l = ctx.listener;
+    if (l.positionX) {
+      l.positionX.value = camPos.x;
+      l.positionY.value = camPos.y;
+      l.positionZ.value = camPos.z;
+      l.forwardX.value = camFwd.x;
+      l.forwardY.value = camFwd.y;
+      l.forwardZ.value = camFwd.z;
+      l.upX.value = camUp.x;
+      l.upY.value = camUp.y;
+      l.upZ.value = camUp.z;
+    } else {
+      l.setPosition(camPos.x, camPos.y, camPos.z);
+      l.setOrientation(camFwd.x, camFwd.y, camFwd.z, camUp.x, camUp.y, camUp.z);
+    }
+    const p = this._panner;
+    if (p.positionX) {
+      p.positionX.value = srcPos.x;
+      p.positionY.value = srcPos.y;
+      p.positionZ.value = srcPos.z;
+    } else {
+      p.setPosition(srcPos.x, srcPos.y, srcPos.z);
+    }
+  }
+
+  _resumeCtx() {
+    const ctx = this._actx;
+    if (!ctx || ctx.state !== 'suspended') return;
+    try {
+      const p = ctx.resume();
+      if (p && p.catch) p.catch(() => { /* needs activation; the button click retries */ });
+    } catch { /* ignore */ }
+  }
+
+  /** Park the audio context between VR sessions (graph itself survives). */
+  suspendAudio() {
+    const ctx = this._actx;
+    if (!ctx || ctx.state !== 'running') return;
+    try {
+      const p = ctx.suspend();
+      if (p && p.catch) p.catch(() => { /* ignore */ });
+    } catch { /* ignore */ }
   }
 
   seekBy(seconds) {

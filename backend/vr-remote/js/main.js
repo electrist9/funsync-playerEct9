@@ -37,7 +37,7 @@ import { SlideshowModel, SlideshowRenderer } from './slideshow.js';
 import { VRScreen } from './vr-screen.js';
 import { resolveVRMode, nextOverride, modeLabel, overrideButtonLabel } from './vr-mode.js';
 import { parseSubtitles, activeCue } from './subtitles.js';
-import { formatTime } from './util.js';
+import { formatTime, audioModeLabel } from './util.js';
 
 const FONT = '"Noto Sans JP", "Hiragino Kaku Gothic ProN", Meiryo, sans-serif';
 const SORT_LABELS = { name: '名前', recent: '追加日', duration: '長さ' };
@@ -195,6 +195,13 @@ class VrApp {
     this._tmpMatrix = new THREE.Matrix4();
     this._origin = new THREE.Vector3();
     this._dir = new THREE.Vector3();
+    // Scratch vectors for the per-frame spatial-audio feed (see
+    // _updateSpatialAudio) — allocated once, reused every frame.
+    this._audioCam = new THREE.Vector3();
+    this._audioFwd = new THREE.Vector3();
+    this._audioUp = new THREE.Vector3();
+    this._audioSrc = new THREE.Vector3();
+    this._audioUnavailableNote = false; // Web Audio graph creation failed
     this._frameError = null; // first frame-loop exception, surfaced on the visible panel
   }
 
@@ -223,6 +230,12 @@ class VrApp {
     button.addEventListener('click', async () => {
       button.disabled = true;
       status.textContent = 'VR セッションを開始しています…';
+      // Build the Web Audio graph HERE, synchronously: this DOM click is
+      // the only reliable user activation (an XR controller select is
+      // not one), and a graph created without it starts suspended —
+      // total silence, because createMediaElementSource already cut the
+      // <video>'s own output. Idempotent across re-entered sessions.
+      this._audioUnavailableNote = !this.player.setupAudioGraph();
       try {
         const session = await navigator.xr.requestSession('immersive-vr', {
           optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking'],
@@ -279,6 +292,9 @@ class VrApp {
       this.mode = 'library';
       this._frameError = null;
       this.toast = { text: 'コントローラーをパネルに向けてトリガーで選択します', until: Date.now() + 6000 };
+      if (this._audioUnavailableNote) {
+        this.toast = { text: '音声3Dはこのブラウザで利用できないため、標準音声で再生します', until: Date.now() + 6000 };
+      }
       this._refreshLibrary(true);
       await this._requestMaxFrameRate(session);
 
@@ -328,6 +344,7 @@ class VrApp {
     this.vrMode = null;
     this._cues = [];
     this.player.close();
+    this.player.suspendAudio(); // park the AudioContext; the graph survives for re-entry
     this.mode = 'library';
     if (this.renderer.domElement.parentNode) {
       this.renderer.domElement.parentNode.removeChild(this.renderer.domElement);
@@ -525,6 +542,7 @@ class VrApp {
       this._updateSubtitle();
       if (this.vrScreen) this.vrScreen.recenter(this.renderer);
       this._updateScreenControls();
+      this._updateSpatialAudio();
       this._updateStickButtons();
       this._updateLibraryScroll();
       this._tickLibraryScroll();
@@ -546,7 +564,7 @@ class VrApp {
           // play() had to fall back to muted (autoplay policy): tell the
           // user where the unmute button is while the panel is still up.
           this.player.policyMuted = false;
-          this.toast = { text: '音声を開始できなかったためミュートにしました。パネルの 🔇 で解除できます', until: Date.now() + 5000 };
+          this.toast = { text: '音声を開始できなかったため MUTE にしました。パネルの MUTE ボタンで解除できます', until: Date.now() + 5000 };
           this._redrawActivePanel();
         }
         // The player panel carries everything the retired head-attached OSD
@@ -577,6 +595,34 @@ class VrApp {
         console.error('[FunSync VR] render error', err);
         this._redrawActivePanel();
       }
+    }
+  }
+
+  /**
+   * Spatial-audio feed for the 音声3D mode: steer the Web Audio listener
+   * to the XR HEAD pose (renderer.xr.getCamera — the ArrayCamera whose
+   * matrixWorld three refreshes every XR frame; the non-XR this.camera
+   * never tracks the headset) and the panner to the screen quad's world
+   * position, i.e. one speaker sitting at the screen. Runs inside the
+   * frame loop, so it carries its OWN try/catch: a persistent audio
+   * failure falls back to plain stereo once instead of poisoning the
+   * loop's shared error handler every frame.
+   */
+  _updateSpatialAudio() {
+    if (this.player.audioMode !== 'spatial' || !this.vrScreen) return;
+    try {
+      const cam = this.renderer.xr.isPresenting ? this.renderer.xr.getCamera() : this.camera;
+      const m = cam.matrixWorld;
+      this._audioCam.setFromMatrixPosition(m);
+      this._audioFwd.set(0, 0, -1).transformDirection(m);
+      this._audioUp.set(0, 1, 0).transformDirection(m);
+      this.vrScreen.quad.getWorldPosition(this._audioSrc);
+      this.player.updateSpatialAudio(this._audioCam, this._audioFwd, this._audioUp, this._audioSrc);
+    } catch (err) {
+      this.player.setAudioMode('stereo');
+      this.toast = { text: '音声3Dを停止し、標準音声に切り替えました', until: Date.now() + 4000 };
+      console.error('[FunSync VR] spatial audio error', err);
+      if (this.playerPanel) this.playerPanel.redraw();
     }
   }
 
@@ -1537,7 +1583,7 @@ class VrApp {
       mk('rew', '-10 秒', () => { this.player.seekBy(-10); this.playerPanel.redraw(); }),
       mk('playpause', playing ? '⏸ 一時停止' : '▶ 再生', () => { this.player.toggle(); this.playerPanel.redraw(); }),
       mk('fwd', '+10 秒', () => { this.player.seekBy(10); this.playerPanel.redraw(); }),
-      mk('mute', this.player.muted ? '🔇 ミュート' : '🔊 音声', () => { this.player.toggleMute(); this.playerPanel.redraw(); }),
+      mk('mute', audioModeLabel(this.player.audioMode), () => { this.player.cycleAudioMode(); this.playerPanel.redraw(); }),
       mk('slideshow', this.slideshow ? 'SS 停止' : 'SS 開始',
         () => this._toggleSlideshow(),
         !this._canSlideshow()),
@@ -2399,7 +2445,7 @@ class VrApp {
       this.vrMode ? `${this.vrMode.projection}/${this.vrMode.stereo}` : '-',
       this.toast ? this.toast.text : '',
       this.player.lastError || '',
-      this.player.muted ? 'muted' : 'sound',
+      this.player.audioMode,
       this._activeVariant || '-',
       this._pendingVariant || '-',
       this._frameError || '',
