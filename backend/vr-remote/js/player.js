@@ -45,7 +45,8 @@ export class VideoPlayer {
     this.wsConnected = false; // sync socket open (device drive also needs the desktop app)
 
     // Audio modes (panel button cycle): 'stereo' (head-locked) →
-    // 'spatial' (3D sound anchored at the screen quad) → 'muted'.
+    // 'spatial' (3D sound from TWO speakers at the screen's left and
+    // right edges — a wide, hall-like stereo image) → 'muted'.
     // The Web Audio graph is created once at VR start (setupAudioGraph);
     // createMediaElementSource re-routes the element's output through it
     // PERMANENTLY, so the gain node — not video.muted — is authoritative
@@ -55,7 +56,9 @@ export class VideoPlayer {
     this._actx = null;
     this._audioSource = null;
     this._gain = null;
-    this._panner = null;
+    this._splitter = null;
+    this._pannerL = null;
+    this._pannerR = null;
     this._spatialBlocked = false; // graph creation failed: hide the 3D step
 
     this._onServerMessage = onServerMessage || (() => {});
@@ -131,20 +134,39 @@ export class VideoPlayer {
   }
 
   // -------------------------------------------------------------------------
-  // Audio modes: 音声ON (stereo, head-locked) → 音声3D (spatial, anchored
-  // at the screen quad) → MUTE.
+  // Audio modes: 音声ON (stereo, head-locked) → 音声3D (spatial, two
+  // speakers at the screen's left and right edges) → MUTE.
   //
   // Web Audio graph (built once, at the DOM [VR を開始] click — an XR
   // controller select is NOT reliable user activation, and a suspended
   // AudioContext means TOTAL silence because createMediaElementSource has
   // already cut the element's own output):
   //
-  //   media element → gain ────────────────→ destination   ('stereo')
-  //   media element → gain → panner (HRTF) → destination   ('spatial')
+  //   media element → gain ────────────────────────→ destination  ('stereo')
+  //   media element → gain → splitter → L → pannerL → destination ('spatial')
+  //                                └───→ R → pannerR → destination
+  //
+  // The splitter keeps the recording's stereo image: the LEFT channel
+  // sounds from the screen's left edge, the RIGHT channel from its right
+  // edge (mono content up-mixes to both, 5.1 down-mixes to stereo first),
+  // which is what widens the sound out like a hall.
   //
   // The graph rides the REUSED <video> element, so it survives close() and
   // whole XR sessions; suspendAudio() only parks the context between them.
   // -------------------------------------------------------------------------
+
+  /** Shared panner tuning — both speakers use the same gentle curve. */
+  _makePanner(ctx) {
+    const p = ctx.createPanner();
+    p.panningModel = 'HRTF';
+    // Gentle distance curve: the thumbstick moves the screen between
+    // 0.5 m and 4 m — the volume must not swing with that.
+    p.distanceModel = 'inverse';
+    p.refDistance = 3;
+    p.maxDistance = 50;
+    p.rolloffFactor = 0.3;
+    return p;
+  }
 
   /**
    * Create the audio graph. Call from the DOM click that starts the XR
@@ -162,29 +184,31 @@ export class VideoPlayer {
       const ctx = new Ctor();
       const source = ctx.createMediaElementSource(this.video);
       const gain = ctx.createGain();
-      const panner = ctx.createPanner();
-      panner.panningModel = 'HRTF';
-      // Gentle distance curve: the thumbstick moves the screen between
-      // 0.5 m and 4 m — the volume must not swing with that.
-      panner.distanceModel = 'inverse';
-      panner.refDistance = 3;
-      panner.maxDistance = 50;
-      panner.rolloffFactor = 0.3;
+      const splitter = ctx.createChannelSplitter(2);
+      const pannerL = this._makePanner(ctx);
+      const pannerR = this._makePanner(ctx);
       gain.gain.value = this.audioMode === 'muted' ? 0 : 1;
       source.connect(gain);
-      gain.connect(this.audioMode === 'spatial' ? panner : ctx.destination);
-      panner.connect(ctx.destination);
+      gain.connect(this.audioMode === 'spatial' ? splitter : ctx.destination);
+      splitter.connect(pannerL, 0); // left channel → screen's left edge
+      splitter.connect(pannerR, 1); // right channel → screen's right edge
+      pannerL.connect(ctx.destination);
+      pannerR.connect(ctx.destination);
       this._actx = ctx;
       this._audioSource = source;
       this._gain = gain;
-      this._panner = panner;
+      this._splitter = splitter;
+      this._pannerL = pannerL;
+      this._pannerR = pannerR;
       this._resumeCtx();
       return true;
     } catch {
       this._spatialBlocked = true;
       this._actx = null;
       this._gain = null;
-      this._panner = null;
+      this._splitter = null;
+      this._pannerL = null;
+      this._pannerR = null;
       return false;
     }
   }
@@ -203,7 +227,7 @@ export class VideoPlayer {
       this._gain.gain.value = mode === 'muted' ? 0 : 1;
       try {
         this._gain.disconnect();
-        this._gain.connect(mode === 'spatial' ? this._panner : this._actx.destination);
+        this._gain.connect(mode === 'spatial' ? this._splitter : this._actx.destination);
       } catch { /* keep the previous routing */ }
     }
     if (mode !== 'muted') {
@@ -221,12 +245,14 @@ export class VideoPlayer {
 
   /**
    * Per-XR-frame spatial feed while mode is 'spatial': listener = XR head
-   * pose, panner = world position of the screen quad. Positions are the
-   * AudioParam setters when present (deprecation-safe setPosition fallback
-   * for older engines). Caller passes plain vectors (no THREE dependency
-   * here) and wraps this in try/catch.
+   * pose, panners = world positions of the screen's LEFT and RIGHT edges
+   * (main.js derives them from the quad's matrix, so they track thumbstick
+   * placement, scale and re-centering). Positions use the AudioParam
+   * setters when present (deprecation-safe setPosition fallback for older
+   * engines). Caller passes plain vectors (no THREE dependency here) and
+   * wraps this in try/catch.
    */
-  updateSpatialAudio(camPos, camFwd, camUp, srcPos) {
+  updateSpatialAudio(camPos, camFwd, camUp, leftPos, rightPos) {
     const ctx = this._actx;
     if (!ctx || this.audioMode !== 'spatial') return;
     const l = ctx.listener;
@@ -244,14 +270,17 @@ export class VideoPlayer {
       l.setPosition(camPos.x, camPos.y, camPos.z);
       l.setOrientation(camFwd.x, camFwd.y, camFwd.z, camUp.x, camUp.y, camUp.z);
     }
-    const p = this._panner;
-    if (p.positionX) {
-      p.positionX.value = srcPos.x;
-      p.positionY.value = srcPos.y;
-      p.positionZ.value = srcPos.z;
-    } else {
-      p.setPosition(srcPos.x, srcPos.y, srcPos.z);
-    }
+    const setPos = (p, v) => {
+      if (p.positionX) {
+        p.positionX.value = v.x;
+        p.positionY.value = v.y;
+        p.positionZ.value = v.z;
+      } else {
+        p.setPosition(v.x, v.y, v.z);
+      }
+    };
+    setPos(this._pannerL, leftPos);
+    setPos(this._pannerR, rightPos);
   }
 
   _resumeCtx() {

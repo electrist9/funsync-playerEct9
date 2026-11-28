@@ -200,7 +200,9 @@ class VrApp {
     this._audioCam = new THREE.Vector3();
     this._audioFwd = new THREE.Vector3();
     this._audioUp = new THREE.Vector3();
-    this._audioSrc = new THREE.Vector3();
+    this._audioLeft = new THREE.Vector3();
+    this._audioRight = new THREE.Vector3();
+    this._audioEdgeX = new THREE.Vector3();
     this._audioUnavailableNote = false; // Web Audio graph creation failed
     this._frameError = null; // first frame-loop exception, surfaced on the visible panel
   }
@@ -602,11 +604,14 @@ class VrApp {
    * Spatial-audio feed for the 音声3D mode: steer the Web Audio listener
    * to the XR HEAD pose (renderer.xr.getCamera — the ArrayCamera whose
    * matrixWorld three refreshes every XR frame; the non-XR this.camera
-   * never tracks the headset) and the panner to the screen quad's world
-   * position, i.e. one speaker sitting at the screen. Runs inside the
-   * frame loop, so it carries its OWN try/catch: a persistent audio
-   * failure falls back to plain stereo once instead of poisoning the
-   * loop's shared error handler every frame.
+   * never tracks the headset) and the two panners to the screen's LEFT
+   * and RIGHT edges, i.e. a speaker pair spanning the picture (left
+   * channel from the left edge, right channel from the right edge). The
+   * edges track thumbstick placement, scale and aspect because they are
+   * derived from the quad's live matrix. Runs inside the frame loop, so
+   * it carries its OWN try/catch: a persistent audio failure falls back
+   * to plain stereo once instead of poisoning the loop's shared error
+   * handler every frame.
    */
   _updateSpatialAudio() {
     if (this.player.audioMode !== 'spatial' || !this.vrScreen) return;
@@ -616,8 +621,14 @@ class VrApp {
       this._audioCam.setFromMatrixPosition(m);
       this._audioFwd.set(0, 0, -1).transformDirection(m);
       this._audioUp.set(0, 1, 0).transformDirection(m);
-      this.vrScreen.quad.getWorldPosition(this._audioSrc);
-      this.player.updateSpatialAudio(this._audioCam, this._audioFwd, this._audioUp, this._audioSrc);
+      const quad = this.vrScreen.quad;
+      quad.getWorldPosition(this._audioLeft); // quad centre
+      this._audioEdgeX.set(1, 0, 0).transformDirection(quad.matrixWorld); // quad's +X in world
+      const halfW = 1.6 * Math.abs(quad.scale.x); // base 3.2 m wide × aspect × thumbstick scale
+      this._audioRight.copy(this._audioLeft);
+      this._audioLeft.addScaledVector(this._audioEdgeX, -halfW);
+      this._audioRight.addScaledVector(this._audioEdgeX, halfW);
+      this.player.updateSpatialAudio(this._audioCam, this._audioFwd, this._audioUp, this._audioLeft, this._audioRight);
     } catch (err) {
       this.player.setAudioMode('stereo');
       this.toast = { text: '音声3Dを停止し、標準音声に切り替えました', until: Date.now() + 4000 };
