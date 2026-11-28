@@ -624,7 +624,9 @@ class VrApp {
       const quad = this.vrScreen.quad;
       quad.getWorldPosition(this._audioLeft); // quad centre
       this._audioEdgeX.set(1, 0, 0).transformDirection(quad.matrixWorld); // quad's +X in world
-      const halfW = 1.6 * Math.abs(quad.scale.x); // base 3.2 m wide × aspect × thumbstick scale
+      // Speakers sit a bit OUTSIDE the picture (1.5 × half-width): the
+      // wider the pair, the more the sound "spreads" like in a hall.
+      const halfW = 2.4 * Math.abs(quad.scale.x); // base 3.2 m wide × aspect × thumbstick scale, ×1.5
       this._audioRight.copy(this._audioLeft);
       this._audioLeft.addScaledVector(this._audioEdgeX, -halfW);
       this._audioRight.addScaledVector(this._audioEdgeX, halfW);
