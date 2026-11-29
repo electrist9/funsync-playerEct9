@@ -80,6 +80,13 @@ const FP_COLS = 4;
 const FP_VISIBLE_ROWS = 2;
 const FP_ERROR_ROWS = 2;
 const STICK_DEADZONE = 0.25;
+// Panorama viewpoint: right-stick left/right pans the 360° environment in
+// 30° steps, but only while NO pointer ray rests on a panel (a ray on a
+// panel keeps the stick for scrolling). Hysteresis (fire at TRIGGER,
+// re-arm at RELEASE) makes one deliberate tilt exactly one step.
+const ENV_YAW_STEP = Math.PI / 6; // 30°
+const ENV_YAW_TRIGGER = 0.7;
+const ENV_YAW_RELEASE = 0.3;
 // Left thumbstick click resets distance/size to the built-in defaults.
 // Quest Browser reports it as gamepad button 3 (verified on-device; the
 // xr-standard thumbstick index 2 never fires there).
@@ -192,6 +199,9 @@ class VrApp {
     this._envApplySeq = 0; // race guard for the async _applyEnvironment loads
     this._environment = ''; // saved env file name ('' = none; see _loadEnvironmentSetting)
     this._loadEnvironmentSetting();
+    this._envYaw = 0; // panorama viewpoint (rad; scene.backgroundRotation.y)
+    this._envYawArmed = true; // hysteresis: the next right-stick tilt may fire one step
+    this._rayOnPanel = false; // set by _updateHover each frame (true = some ray is on a panel)
     this.toast = null; // { text, until }
     this._hover = null; // { controller, mesh, uv, distance }
     this._playerSig = ''; // player-panel refresh gate (see _playerSignature)
@@ -585,6 +595,7 @@ class VrApp {
       this._tickFolderScroll();
       this._updateEnvScroll();
       this._tickEnvScroll();
+      this._updateEnvYaw();
       if (this.toast && Date.now() > this.toast.until) {
         this.toast = null;
         this._redrawActivePanel();
@@ -943,6 +954,37 @@ class VrApp {
     this.envPanel.redraw();
   }
 
+  /**
+   * Panorama viewpoint: right-stick left/right rotates the 360°
+   * environment background in 30° steps (see ENV_YAW_*). Skipped while no
+   * panorama is applied or any pointer ray rests on a panel — there the
+   * stick belongs to the panel scrolls. Pure yaw on
+   * scene.backgroundRotation, so head and video placement are untouched.
+   */
+  _updateEnvYaw() {
+    if (!this._envTexture || this._rayOnPanel) {
+      this._envYawArmed = true;
+      return;
+    }
+    let x = 0;
+    for (const controller of this.controllers) {
+      const src = controller.userData.inputSource;
+      if (!src || src.handedness !== 'right') continue;
+      const gp = src.gamepad;
+      if (!gp || !gp.axes || gp.axes.length <= STICK_AXIS_X) continue;
+      x = gp.axes[STICK_AXIS_X] || 0;
+      break;
+    }
+    if (Math.abs(x) <= ENV_YAW_RELEASE) this._envYawArmed = true;
+    if (!this._envYawArmed || Math.abs(x) < ENV_YAW_TRIGGER) return;
+    this._envYawArmed = false;
+    this._envYaw += (x > 0 ? 1 : -1) * ENV_YAW_STEP;
+    // Stick right turns the panorama +Y (counter-clockwise seen from
+    // above), which slides the front content to the viewer's left —
+    // i.e. the view pans right, like leaning into it.
+    if (this.scene) this.scene.backgroundRotation.y = this._envYaw;
+  }
+
   _targets() {
     // Like the folder picker, the env picker is modal for raycasts while
     // open (invisible meshes are still hit, so the hidden library panel is
@@ -1000,6 +1042,16 @@ class VrApp {
       }
     }
     this._hover = best;
+
+    // Panorama yaw needs to know whether any ray rests on a PANEL: the
+    // raycast targets also include non-panels (video quad, surround
+    // sphere), so compare against the panel meshes by identity.
+    this._rayOnPanel = !!(best && (
+      (this.libraryPanel && best.mesh === this.libraryPanel.mesh) ||
+      (this.playerPanel && best.mesh === this.playerPanel.mesh) ||
+      (this._fp && this.folderPanel && best.mesh === this.folderPanel.mesh) ||
+      (this._env && this.envPanel && best.mesh === this.envPanel.mesh)
+    ));
 
     // Exactly one panel may show a hovered region at a time.
     const panels = [this.libraryPanel, this.playerPanel];
@@ -1404,7 +1456,13 @@ class VrApp {
     regions.push({ x: (bx -= width(folderLabel)), y: 40, w: width(folderLabel), h: 64, id: 'foldermode', label: folderLabel,
       onClick: () => { lib.setFolderMode(!lib.folderMode); this._saveLibrarySettings(); this._redrawLibrary(); } });
     // 360°環境: shows the chosen file name (or なし); opens the picker.
-    const envLabel = `🌄 ${this._environment ? ellipsize(ctx, this._environment.replace(/\.[^.]+$/, ''), 360) : 'なし'}`;
+    // A long file name must never push this button into the title on the
+    // left (reported overlapping on-device): reserve the title zone and
+    // ellipsize the label down to whatever header space is actually left
+    // (envSpace minus emoji/space/padding).
+    const envName = this._environment ? this._environment.replace(/\.[^.]+$/, '') : '';
+    const envSpace = Math.max(140, bx - 16 - 260);
+    const envLabel = `🌄 ${envName ? ellipsize(ctx, envName, envSpace - 88) : 'なし'}`;
     bx -= 16;
     regions.push({ x: (bx -= width(envLabel)), y: 40, w: width(envLabel), h: 64, id: 'env', label: envLabel,
       onClick: () => this._openEnvPicker() });
@@ -2371,6 +2429,7 @@ class VrApp {
       if (this._envTexture) this._envTexture.dispose();
       this._envTexture = tex;
       this.scene.background = tex;
+      this.scene.backgroundRotation.y = this._envYaw; // keep the panned viewpoint
       this._updateGridVisibility();
       if (!quiet) {
         this.toast = { text: `VR環境を適用: ${name}`, until: Date.now() + 4000 };
