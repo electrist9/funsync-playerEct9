@@ -48,6 +48,10 @@ const SETTINGS_KEY = 'funsync.vr.library-settings';
 // Flat-screen placement (left-thumbstick distance + size) persists in the
 // browser's localStorage so the next VR session opens where the user left it.
 const PLAYER_SETTINGS_KEY = 'funsync.vr.player-settings';
+// Chosen 360° environment image (raw file name from
+// <user_data_dir>/environments/, see routes/vr_environments.py). Absent /
+// empty = plain grid background.
+const ENV_SETTINGS_KEY = 'funsync.vr.environment';
 // Player-panel auto-hide: after this much idle time during playback the
 // control panel fades fully out of view (see _updatePanelFade). The mesh
 // stays visible=true at opacity 0, which keeps it raycastable so aiming
@@ -179,6 +183,15 @@ class VrApp {
     // Modal slideshow-folder picker (built with the player rig).
     this.folderPanel = null;
     this._fp = null; // picker state { path, parent, dirs, scroll, scrollTarget, loading, busy, error, current } while open
+    // Modal 360°-environment picker (built with the library panel).
+    this.envPanel = null;
+    this._env = null; // picker state { items, configured, dir, scroll, scrollTarget, loading, error } while open
+    this._envScrollAcc = 0; // fractional right-stick env-picker scroll carry
+    this._envThumbs = new Map(); // item name → { img, state } (cover tiles)
+    this._envTexture = null; // active equirect background texture (scene.background)
+    this._envApplySeq = 0; // race guard for the async _applyEnvironment loads
+    this._environment = ''; // saved env file name ('' = none; see _loadEnvironmentSetting)
+    this._loadEnvironmentSetting();
     this.toast = null; // { text, until }
     this._hover = null; // { controller, mesh, uv, distance }
     this._playerSig = ''; // player-panel refresh gate (see _playerSignature)
@@ -299,6 +312,10 @@ class VrApp {
       }
       this._refreshLibrary(true);
       await this._requestMaxFrameRate(session);
+      // Re-apply the saved 360° environment to the fresh scene (fire-and-
+      // forget: _applyEnvironment has its own try/catch + toast, and the
+      // scene-rebuild race is guarded by _envApplySeq).
+      if (this._environment) this._applyEnvironment(this._environment, true);
 
       this.renderer.setAnimationLoop(() => this._frame());
     } catch (err) {
@@ -339,6 +356,11 @@ class VrApp {
     this.renderer.setAnimationLoop(null);
     this._disableSlideshow();
     this._closeFolderPicker();
+    this._closeEnvPicker();
+    if (this._envTexture) {
+      this._envTexture.dispose();
+      this._envTexture = null;
+    }
     if (this.vrScreen) {
       this.vrScreen.dispose();
       this.vrScreen = null;
@@ -387,6 +409,17 @@ class VrApp {
     this.libraryPanel.mesh.position.set(0, 1.5, -1.9);
     this.libraryPanel.setDraw(() => this._drawLibrary());
     this.libraryGroup.add(this.libraryPanel.mesh);
+    // Modal 360°-environment picker: same slot as the library panel (it
+    // hides while open, like the folder picker in the player rig). Lives in
+    // libraryGroup because it is opened from the library header.
+    this.envPanel = new UIPanel({ worldWidth: 1.7, pixelWidth: 1280, pixelHeight: 960 });
+    this.envPanel.mesh.position.set(0, 1.5, -1.9);
+    this.envPanel.mesh.material.depthWrite = false;
+    this.envPanel.mesh.material.depthTest = false;
+    this.envPanel.mesh.renderOrder = 4;
+    this.envPanel.setDraw(() => this._drawEnvPicker());
+    this.envPanel.mesh.visible = false;
+    this.libraryGroup.add(this.envPanel.mesh);
     this.scene.add(this.libraryGroup);
   }
 
@@ -550,6 +583,8 @@ class VrApp {
       this._tickLibraryScroll();
       this._updateFolderScroll();
       this._tickFolderScroll();
+      this._updateEnvScroll();
+      this._tickEnvScroll();
       if (this.toast && Date.now() > this.toast.until) {
         this.toast = null;
         this._redrawActivePanel();
@@ -857,7 +892,62 @@ class VrApp {
     this.folderPanel.redraw();
   }
 
+  /** Right-stick row scroll for the environment picker grid (see
+   * _updateFolderScroll). Only active while the picker is open. */
+  _updateEnvScroll() {
+    const st = this._env;
+    if (!st) {
+      this._envScrollAcc = 0;
+      return;
+    }
+    let y = 0;
+    for (const controller of this.controllers) {
+      const src = controller.userData.inputSource;
+      if (!src || src.handedness !== 'right') continue;
+      const gp = src.gamepad;
+      if (!gp || !gp.axes || gp.axes.length <= STICK_AXIS_Y) continue;
+      const ay = gp.axes[STICK_AXIS_Y] || 0;
+      if (Math.abs(ay) >= STICK_DEADZONE) y = ay; // gamepad Y: stick up = negative
+      break;
+    }
+    if (!y) {
+      this._envScrollAcc = 0;
+      return;
+    }
+    const mag = (Math.abs(y) - STICK_DEADZONE) / (1 - STICK_DEADZONE);
+    this._envScrollAcc += Math.sign(y) * mag * (0.25 / FP_COLS);
+    let steps = 0;
+    while (Math.abs(this._envScrollAcc) >= 1) {
+      const dir = Math.sign(this._envScrollAcc);
+      this._envScrollAcc -= dir;
+      steps += dir;
+    }
+    if (!steps) return;
+    // +1 for the leading 「なし」 pseudo-tile drawn by _drawEnvPicker.
+    const total = (st.items ? st.items.length : 0) + 1;
+    const rowsVisible = st.error ? FP_ERROR_ROWS : FP_VISIBLE_ROWS;
+    const pageSize = FP_COLS * rowsVisible;
+    const aligned = Math.ceil(total / FP_COLS) * FP_COLS - pageSize;
+    const max = Math.max(0, Math.floor(aligned / FP_COLS) * FP_COLS);
+    const next = Math.min(max, Math.max(0, st.scrollTarget + steps * FP_COLS));
+    if (next !== st.scrollTarget) st.scrollTarget = next;
+  }
+
+  /** Ease the environment picker scroll toward its target. */
+  _tickEnvScroll() {
+    const st = this._env;
+    if (!st || !this.envPanel) return;
+    if (st.scroll === st.scrollTarget) return;
+    const d = st.scrollTarget - st.scroll;
+    st.scroll = Math.abs(d) < 0.02 ? st.scrollTarget : st.scroll + d * 0.25;
+    this.envPanel.redraw();
+  }
+
   _targets() {
+    // Like the folder picker, the env picker is modal for raycasts while
+    // open (invisible meshes are still hit, so the hidden library panel is
+    // swapped out entirely).
+    if (this.envPanel && this._env) return [this.envPanel.mesh];
     if (this.mode === 'library') return [this.libraryPanel.mesh];
     // The folder picker is modal for raycasts too: it is always DRAWN in
     // front (depthTest off, renderOrder 4) but sits at a fixed 2.2 m, while
@@ -914,6 +1004,7 @@ class VrApp {
     // Exactly one panel may show a hovered region at a time.
     const panels = [this.libraryPanel, this.playerPanel];
     if (this.folderPanel && this._fp) panels.push(this.folderPanel);
+    if (this.envPanel && this._env) panels.push(this.envPanel);
     for (const panel of panels) {
       if (best && best.mesh === panel.mesh && best.uv) panel.handleHover(best.uv);
       else panel.clearHover();
@@ -1053,6 +1144,29 @@ class VrApp {
     this._savePlayerSettings();
   }
 
+  // Environment persistence: the chosen file NAME only (the server maps
+  // it back to the environments folder). '' / absent = no environment.
+  _loadEnvironmentSetting() {
+    try {
+      const raw = localStorage.getItem(ENV_SETTINGS_KEY);
+      this._environment = typeof raw === 'string' ? raw : '';
+    } catch {
+      this._environment = ''; // Storage blocked: session-only choice.
+    }
+  }
+
+  _saveEnvironmentSetting() {
+    try {
+      if (this._environment) {
+        localStorage.setItem(ENV_SETTINGS_KEY, this._environment);
+      } else {
+        localStorage.removeItem(ENV_SETTINGS_KEY);
+      }
+    } catch {
+      // Storage full/blocked: the choice simply stays session-only.
+    }
+  }
+
   // Apply the stored/computed placement to the quad and the panels that
   // ride in its plane. Called on open (so a reloaded page restores it) and
   // from the thumbstick handler.
@@ -1150,6 +1264,7 @@ class VrApp {
       : null;
     this._pendingVariant = null;
     this._closeFolderPicker();
+    this._closeEnvPicker();
 
     // Projection mode: reset the manual override, then trust the backend's
     // filename-derived vrFormat (see vr_api / vr-mode.js).
@@ -1194,12 +1309,12 @@ class VrApp {
   }
 
   /**
-   * The floor grid only grounds the empty room — a surround sphere already
-   * encloses the viewer, and the grid plane would slice through its
-   * interior and show over the video.
+   * The floor grid only grounds the empty room — a surround sphere or a
+   * 360° panorama already encloses the viewer, and the grid plane would
+   * slice through their interior and show over the video / photo.
    */
   _updateGridVisibility() {
-    if (this.grid) this.grid.visible = !(this.vrScreen && this.vrScreen.sphere);
+    if (this.grid) this.grid.visible = !(this.vrScreen && this.vrScreen.sphere) && !this._envTexture;
   }
 
   async _loadSubtitles(video) {
@@ -1227,6 +1342,7 @@ class VrApp {
     this._flushPlayerSave();
     this._disableSlideshow();
     this._closeFolderPicker();
+    this._closeEnvPicker();
     // Tear the surround sphere down so nothing hangs around in library mode.
     if (this.vrScreen) this.vrScreen.applyMode(this.renderer, { projection: 'flat', stereo: 'mono', fovDeg: 0 });
     this._updateGridVisibility();
@@ -1262,7 +1378,7 @@ class VrApp {
     ctx.font = `600 40px ${FONT}`;
     ctx.fillText('VRライブラリ', 40, 64);
 
-    // Header buttons (right to left): refresh, sort, view-mode, folder.
+    // Header buttons (right to left): refresh, sort, view-mode, folder, env.
     const regions = [];
     ctx.font = `28px ${FONT}`;
     const btnRight = W - 40;
@@ -1287,6 +1403,11 @@ class VrApp {
     bx -= 16;
     regions.push({ x: (bx -= width(folderLabel)), y: 40, w: width(folderLabel), h: 64, id: 'foldermode', label: folderLabel,
       onClick: () => { lib.setFolderMode(!lib.folderMode); this._saveLibrarySettings(); this._redrawLibrary(); } });
+    // 360°環境: shows the chosen file name (or なし); opens the picker.
+    const envLabel = `🌄 ${this._environment ? ellipsize(ctx, this._environment.replace(/\.[^.]+$/, ''), 360) : 'なし'}`;
+    bx -= 16;
+    regions.push({ x: (bx -= width(envLabel)), y: 40, w: width(envLabel), h: 64, id: 'env', label: envLabel,
+      onClick: () => this._openEnvPicker() });
 
     // Status line: totals + visible range (scroll position), plus a
     // breadcrumb and an "up" button while folder mode is on. Labels come
@@ -2120,6 +2241,353 @@ class VrApp {
     return entry;
   }
 
+  // -------------------------------------------------------------------------
+  // 360° VR環境ピッカー — equirectangular photos (JPEG/PNG) dropped into
+  // the server's <user_data_dir>/environments/ folder. The backend lists
+  // them and addresses every image by INDEX + name (never a raw path), so
+  // the client only ever uses the imageUrl/thumbUrl it was handed. The
+  // chosen file name persists in localStorage and is re-applied (as
+  // scene.background) whenever a new XR session starts.
+  // -------------------------------------------------------------------------
+
+  /**
+   * Modal like the folder picker: the library panel goes away while the
+   * picker is open so rays can never hit hidden library rows.
+   */
+  _openEnvPicker() {
+    if (!this.envPanel || this._env) return;
+    const st = this._env = { items: [], configured: false, dir: null, scroll: 0, scrollTarget: 0, loading: true, error: null };
+    this._envScrollAcc = 0;
+    if (this.libraryPanel) this.libraryPanel.mesh.visible = false;
+    this.envPanel.clearHover();
+    this.envPanel.mesh.visible = true;
+    this._envLoad(st);
+  }
+
+  /** Safe to call even when the picker was never built/opened. */
+  _closeEnvPicker() {
+    this._env = null;
+    if (this.envPanel) {
+      this.envPanel.clearHover();
+      this.envPanel.mesh.visible = false;
+    }
+    if (this.libraryPanel) this.libraryPanel.mesh.visible = true;
+  }
+
+  /** Fetch the server listing for the open picker (TTL-cached server-side). */
+  async _envLoad(st) {
+    st.loading = true;
+    st.error = null;
+    this.envPanel.redraw();
+    try {
+      const res = await fetch('/api/vr/environments', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`environments ${res.status}`);
+      const data = await res.json();
+      if (this._env !== st) return; // picker closed meanwhile
+      st.configured = !!data.configured;
+      st.dir = typeof data.dir === 'string' ? data.dir : null;
+      st.items = Array.isArray(data.items)
+        ? data.items.filter((it) => it && typeof it.name === 'string' && typeof it.imageUrl === 'string')
+        : [];
+      st.scroll = 0; st.scrollTarget = 0; this._envScrollAcc = 0;
+      st.loading = false;
+      this.envPanel.redraw();
+    } catch (err) {
+      console.error('[FunSync VR] environment listing failed', err);
+      if (this._env !== st) return;
+      st.loading = false;
+      st.error = '環境一覧を読み込めませんでした。';
+      this.envPanel.redraw();
+    }
+  }
+
+  /**
+   * Lazy thumbnail for one listing tile, keyed by index+name (the server's
+   * addressing). No retry ladder: thumb failures (e.g. no ffmpeg) are
+   * permanent for the session and the tile just keeps its glyph.
+   */
+  _envThumbFor(item) {
+    if (!item || !item.thumbUrl) return null;
+    const key = `${item.index}|${item.name}`;
+    let entry = this._envThumbs.get(key);
+    if (!entry) {
+      if (this._envThumbs.size > 400) this._envThumbs.clear(); // bound the Image set
+      entry = { img: new Image(), state: 'loading' };
+      entry.img.onload = () => {
+        entry.state = entry.img.naturalWidth > 1 ? 'ready' : 'failed';
+        if (this._env && this.envPanel) this.envPanel.redraw();
+      };
+      entry.img.onerror = () => {
+        entry.state = 'failed';
+        if (this._env && this.envPanel) this.envPanel.redraw();
+      };
+      entry.img.src = item.thumbUrl;
+      this._envThumbs.set(key, entry);
+    }
+    return entry;
+  }
+
+  /**
+   * Resolve the saved file name through the server listing (the image URL
+   * must come from the server: index + name guard, never a client-built
+   * path) and paint it on scene.background as an equirect panorama.
+   * Runs fire-and-forget from _enterSession and the picker, so it owns its
+   * try/catch — a throw here would poison the XR frame loop.
+   */
+  async _applyEnvironment(name, quiet) {
+    const token = ++this._envApplySeq; // latest call wins; stale ones bail out
+    if (!name) {
+      this._clearEnvironmentTexture();
+      if (!quiet) {
+        this.toast = { text: 'VR環境を解除しました', until: Date.now() + 4000 };
+        this._redrawActivePanel();
+      }
+      return;
+    }
+    try {
+      const res = await fetch('/api/vr/environments', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`environments ${res.status}`);
+      const data = await res.json();
+      const items = Array.isArray(data.items) ? data.items : [];
+      const item = items.find((it) => it && it.name === name && typeof it.imageUrl === 'string');
+      if (token !== this._envApplySeq) return; // a newer choice won
+      if (!item) {
+        // The file went missing (or the picker deleted it) since it was
+        // chosen — fall back to the flat room rather than a broken sky.
+        this._clearEnvironmentTexture();
+        if (!quiet) {
+          this.toast = { text: `環境ファイルが見つかりません: ${name}`, until: Date.now() + 5000 };
+          this._redrawActivePanel();
+        }
+        return;
+      }
+      const tex = await new THREE.TextureLoader().loadAsync(item.imageUrl);
+      if (token !== this._envApplySeq || !this.scene) {
+        tex.dispose(); // a newer choice won, or the session closed
+        return;
+      }
+      tex.mapping = THREE.EquirectangularReflectionMapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      if (this._envTexture) this._envTexture.dispose();
+      this._envTexture = tex;
+      this.scene.background = tex;
+      this._updateGridVisibility();
+      if (!quiet) {
+        this.toast = { text: `VR環境を適用: ${name}`, until: Date.now() + 4000 };
+        this._redrawActivePanel();
+      }
+    } catch (err) {
+      console.error('[FunSync VR] environment apply failed', err);
+      if (token === this._envApplySeq && !quiet) {
+        this.toast = { text: `環境を読み込めませんでした: ${name}`, until: Date.now() + 5000 };
+        this._redrawActivePanel();
+      }
+    }
+  }
+
+  /** Back to the flat default room (also hides the grid again logic). */
+  _clearEnvironmentTexture() {
+    if (this._envTexture) {
+      this._envTexture.dispose();
+      this._envTexture = null;
+    }
+    if (this.scene) this.scene.background = new THREE.Color(0x0a0c14);
+    this._updateGridVisibility();
+  }
+
+  /** Commit a picker choice (null = なし): persist, apply, close. */
+  _selectEnvironment(item) {
+    const name = item && typeof item.name === 'string' ? item.name : '';
+    this._environment = name;
+    this._saveEnvironmentSetting();
+    this._applyEnvironment(name, false);
+    this._closeEnvPicker();
+    this._redrawLibrary(); // 🌄 header button shows the new name
+  }
+
+  _drawEnvPicker() {
+    const panel = this.envPanel;
+    if (!panel) return;
+    const { ctx } = panel;
+    const W = panel.pixelWidth;
+    const H = panel.pixelHeight;
+    const st = this._env;
+
+    drawPanelBackground(ctx, W, H, { fill: '#0e101a' });
+    ctx.save();
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#e8ecf8';
+    ctx.font = `600 40px ${FONT}`;
+    ctx.fillText('🌄 VR環境（360°写真）', 40, 64);
+
+    // Action buttons, right to left: 更新 / とじる.
+    ctx.font = `600 28px ${FONT}`;
+    const closeW = Math.max(130, ctx.measureText('✕ とじる').width + 40);
+    const closeX = W - 40 - closeW;
+    const reloadW = Math.max(130, ctx.measureText('更新').width + 40);
+    const reloadX = closeX - 14 - reloadW;
+    const actions = [
+      {
+        x: reloadX, y: 34, w: reloadW, h: 60, id: 'reload', label: '更新',
+        onClick: () => this._env && this._envLoad(this._env),
+        disabled: !!(st && st.loading),
+      },
+      {
+        x: closeX, y: 34, w: closeW, h: 60, id: 'close', label: '✕ とじる',
+        onClick: () => this._closeEnvPicker(),
+      },
+    ];
+    for (const r of actions) drawButton(ctx, r, panel, { fontSize: 28 });
+    ctx.textAlign = 'left'; // drawButton leaves 'center' behind
+    const regions = actions.map((r) => ({ ...r }));
+
+    // Where the photos live — the drop-in folder the user maintains.
+    ctx.font = `600 26px ${FONT}`;
+    ctx.fillStyle = '#c9d2e8';
+    const hintLine = st && st.dir ? `📂 ${st.dir} に JPEG/PNG を置きます`
+      : '環境フォルダが未設定です（サーバーの user-data-dir が必要です）';
+    ctx.fillText(ellipsize(ctx, hintLine, W - 80), 40, 124);
+
+    if (st && st.error) {
+      ctx.fillStyle = '#ff5d5d';
+      ctx.font = `600 24px ${FONT}`;
+      let ey = 164;
+      for (const ln of wrapLines(ctx, st.error, W - 80, 2)) {
+        ctx.fillText(ln, 40, ey);
+        ey += 30;
+      }
+    }
+
+    // 4列×2行のグリッド（フォルダピッカーと同形状・同スクロール）。
+    const cols = FP_COLS;
+    const rows = st && st.error ? FP_ERROR_ROWS : FP_VISIBLE_ROWS;
+    const gridTop = st && st.error ? 196 : 160;
+    const gap = 16;
+    const tileW = Math.floor((W - 64 - gap * (cols - 1)) / cols);
+    const bandSize = tileW - 20;
+    const tileH = bandSize + 78;
+    const rowPitch = tileH + 14;
+    const bandBottom = gridTop + rows * rowPitch;
+    const images = st && !st.loading ? st.items : [];
+    // Leading pseudo-tile clears the environment back to the flat room.
+    const items = [{ kind: 'none' }];
+    for (const it of images) items.push({ kind: 'img', item: it });
+    const scroll = st ? st.scroll : 0;
+    const drawCover = (img, bx, by, bw, bh, radius) => {
+      ctx.save();
+      roundRect(ctx, bx, by, bw, bh, radius);
+      ctx.clip();
+      try {
+        const scale = Math.max(bw / img.naturalWidth, bh / img.naturalHeight);
+        const dw = img.naturalWidth * scale;
+        const dh = img.naturalHeight * scale;
+        ctx.drawImage(img, bx + (bw - dw) / 2, by + (bh - dh) / 2, dw, dh);
+      } catch (err) { /* decoding hiccup: keep the placeholder underneath */ }
+      ctx.restore();
+    };
+    const coverFor = (item) => {
+      const entry = this._envThumbFor(item);
+      return entry && entry.state === 'ready' ? entry.img : null;
+    };
+    if (st && st.loading) {
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#8b93ad';
+      ctx.font = `600 30px ${FONT}`;
+      ctx.fillText('読み込み中…', W / 2, gridTop + (rows * rowPitch) / 2);
+      ctx.textAlign = 'left';
+    } else {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(24, gridTop, W - 48, bandBottom - gridTop);
+      ctx.clip();
+      const start = Math.max(0, Math.floor(scroll));
+      for (let gi = start; gi < items.length; gi++) {
+        const item = items[gi];
+        const x = 32 + (gi % cols) * (tileW + gap);
+        const y = gridTop + (Math.floor(gi / cols) - scroll / cols) * rowPitch;
+        if (y >= bandBottom) break; // later rows are even lower
+        if (y + tileH <= gridTop) continue; // row sliding out the top
+        const cx = x + tileW / 2;
+        const hovered = panel.hoverId === `env${gi}`;
+        const isCurrent = item.kind === 'none'
+          ? !this._environment
+          : !!(this._environment && item.item.name === this._environment);
+        roundRect(ctx, x, y, tileW, tileH, 12);
+        ctx.fillStyle = hovered ? '#3d4a7a' : '#232a40';
+        ctx.fill();
+        if (isCurrent) {
+          ctx.strokeStyle = '#ffd76a';
+          ctx.lineWidth = 3;
+          roundRect(ctx, x + 1.5, y + 1.5, tileW - 3, tileH - 3, 11);
+          ctx.stroke();
+        }
+        const bandX = x + 10, bandY = y + 10;
+        roundRect(ctx, bandX, bandY, bandSize, bandSize, 8);
+        ctx.fillStyle = '#1a2136';
+        ctx.fill();
+        if (item.kind === 'img') {
+          const cover = coverFor(item.item);
+          if (cover) {
+            drawCover(cover, bandX, bandY, bandSize, bandSize, 8);
+          } else {
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#5c6584';
+            ctx.font = `600 44px ${FONT}`;
+            ctx.fillText('🌄', cx, bandY + bandSize / 2 + 15);
+          }
+        } else {
+          ctx.textAlign = 'center';
+          ctx.fillStyle = '#5c6584';
+          ctx.font = `600 44px ${FONT}`;
+          ctx.fillText('🚫', cx, bandY + bandSize / 2 + 15);
+        }
+        let bottom = '';
+        if (isCurrent) bottom = '適用中';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#e8ecf8';
+        ctx.font = `600 26px ${FONT}`;
+        const tileName = item.kind === 'none'
+          ? 'なし（グリッド背景）'
+          : (item.item.name.replace(/\.[^.]+$/, ''));
+        ctx.fillText(ellipsize(ctx, tileName, tileW - 24), cx, bottom ? y + bandSize + 32 : y + bandSize + 48);
+        if (bottom) {
+          ctx.fillStyle = '#ffd76a';
+          ctx.font = `600 20px ${FONT}`;
+          ctx.fillText(bottom, cx, y + bandSize + 62);
+        }
+        ctx.textAlign = 'left';
+        regions.push({
+          x, y, w: tileW, h: tileH, id: `env${gi}`, label: '',
+          disabled: !!(st && st.loading),
+          onClick: () => this._selectEnvironment(item.kind === 'img' ? item.item : null),
+        });
+      }
+      ctx.restore();
+      if (items.length > cols * rows) {
+        const first = start + 1;
+        const last = Math.min(items.length, start + cols * rows);
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#8b93ad';
+        ctx.font = `600 24px ${FONT}`;
+        ctx.fillText(`${first}–${last} / ${items.length} 件`, W / 2, bandBottom + 24);
+        ctx.textAlign = 'left';
+      }
+    }
+
+    // Toast strip, same as the folder picker.
+    if (this.toast) {
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ffd76a';
+      ctx.font = `600 26px ${FONT}`;
+      ctx.fillText(ellipsize(ctx, this.toast.text, W - 120), W / 2, H - 30);
+      ctx.textAlign = 'left';
+    }
+
+    ctx.restore();
+    panel.setRegions(regions);
+  }
+
   _drawFolderPicker() {
     const panel = this.folderPanel;
     if (!panel) return;
@@ -2435,6 +2903,10 @@ class VrApp {
       // Folder picker is modal: everything (toasts, sync echoes) paints
       // onto it while it is open, never the hidden control row.
       this.folderPanel.redraw();
+      return;
+    }
+    if (this._env && this.envPanel) {
+      this.envPanel.redraw();
       return;
     }
     const panel = this.mode === 'player' ? this.playerPanel : this.libraryPanel;

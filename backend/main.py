@@ -19,6 +19,7 @@ from routes.locale import router as locale_router, set_user_data_dir
 from routes.generate import router as generate_router
 from routes.slideshow import router as slideshow_router
 from routes.slideshow import media_router as slideshow_media_router
+from routes.vr_environments import router as vr_environments_router
 
 app = FastAPI(title="FunSync Backend", version="0.1.0")
 
@@ -46,6 +47,7 @@ app.include_router(locale_router, prefix="/api/remote", tags=["locale"])
 app.include_router(generate_router, prefix="/api/generate", tags=["generate"])
 app.include_router(slideshow_router, prefix="/api/remote/slideshow", tags=["slideshow"])
 app.include_router(slideshow_media_router, prefix="/api/media/slideshow", tags=["slideshow-media"])
+app.include_router(vr_environments_router, tags=["vr-environments"])
 
 # Web remote SPA served at /remote/ — static files live in backend/web-remote/.
 # Resolve relative to this file so it works both in dev (python main.py) and
