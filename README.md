@@ -52,6 +52,18 @@ A local desktop video player with device synchronization for funscript playback.
 - **PCVR companion bridge** — HereSphere on PC (SteamVR, Virtual Desktop) driven via its timestamp API; all devices follow.
 - **Session status card** docks bottom-right when an external source is driving playback, with a 50-entry history viewer and a VR ↔ Web Remote last-wins mutex.
 
+### VR Headset Browser (new in 1.7.0)
+- **VR browser client** — a separate WebXR page at `/vr/` (the Web Remote above stays the 2D flat-browser UI). Opens a full 3D space in the headset's own browser — no headset app, no HereSphere — built on Three.js
+- Open `https://<your-PC>:5123/vr/` in the headset browser. WebXR requires HTTPS, so start FunSync with `--tls` (self-signed cert; accept it once), or use the `adb reverse tcp:5123 tcp:5123` fallback with `http://localhost:5123/vr/`
+- 3D library and player panels you point at with the controllers; thumbstick scrolls the lists
+- The video screen floats in the space: **left thumbstick** adjusts its distance and size, **thumbstick click** resets and recenters everything
+- **120 Hz** rendering on supported headsets
+- **Spatial audio** — a three-state sound button (off / stereo / 3D): in 3D mode stereo plays from two sound points beside the screen, and the spacing follows the screen size
+- **Funscript variants** switch (🎢) and the **slideshow photo folder** picker (📷) live right on the player panel
+- Square 1:1 cover art in a 4-column grid
+- **360° photo environments** — drop equirectangular JPG/PNG panoramas into the `environments` folder in FunSync's data folder, then pick one via the 🌄 button in the library header (thumbnail picker with a "none / grid floor" option); your choice is remembered
+- **Environment viewpoint** — with no controller ray on a panel, **right thumbstick left/right** pans the panorama in 30° steps
+
 ### EroScripts Integration
 - Search and download community funscripts from within the app
 - Login with 2FA support (authenticator app), persistent session
