@@ -1260,8 +1260,37 @@ class VrApp {
     // Panel sits in the screen's own plane (no overlap: panel top edge
     // y 0.725 stays below the screen's pinned bottom edge y 0.75); the
     // subtitle hides just behind it so the panel still occludes captions.
-    this.playerPanel.mesh.position.z = -dist;
+    this._applyPlayerPanelPlacement();
     this.subtitlePanel.mesh.position.z = -dist - 0.1;
+  }
+
+  /**
+   * Control-panel placement. Normally upright in the screen's plane, its
+   * top edge just below the pinned video bottom. While a life-size photo
+   * occupies that plane from the floor up — and its floor-fold strip lies
+   * on the floor toward the viewer — an upright panel would cut straight
+   * through the picture, so lay the panel flat on the floor just short of
+   * the strip's near end instead.
+   */
+  _applyPlayerPanelPlacement() {
+    const panel = this.playerPanel;
+    if (!panel) return;
+    const mesh = panel.mesh;
+    const dist = this._screenDist;
+    const life = this.vrScreen ? this.vrScreen._life : null;
+    if (this._lifeSizeOn && life) {
+      const foldH = life.fold && life.fold.h > 0 ? life.fold.h : 0;
+      const depth = panel.geometry.parameters.height; // lies along world Z when flat
+      // Canvas top edge tips toward the screen; the panel (transparent,
+      // depthWrite false) paints over the fold strip's floor plane at
+      // y 0.002. Clamped so a long fold never pushes it under the viewer.
+      const z = Math.min(-dist + foldH + 0.06 + depth / 2, -(0.9 + depth / 2));
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.set(0, 0.004, z);
+    } else {
+      mesh.rotation.x = 0;
+      mesh.position.set(0, 0.45, -dist);
+    }
   }
 
   /**
@@ -1814,6 +1843,7 @@ class VrApp {
       }
       this._schedulePlayerSave();
       this.playerPanel.redraw();
+      this._applyPlayerPanelPlacement();
     };
     const setEyeMode = (mode) => {
       if (mode === this._eyeMode) return;
@@ -2043,8 +2073,11 @@ class VrApp {
         this._facePump(ss);
       }
 
-      this.screenMesh.material.map = texture;
-      this.screenMesh.material.needsUpdate = true;
+      // Route through VRScreen so its shared texture reference — and the
+      // life-size floor-fold strip's material, created lazily from it —
+      // follow the slideshow canvas. Assigning only the quad material's
+      // map left the fold strip sampling the video texture.
+      this.vrScreen.setTexture(texture);
       // The video quad may have been shrunk to the video's aspect; the
       // slideshow composites 16:9, so restore the full-size quad.
       this.vrScreen.setAspect(renderer.canvas.width, renderer.canvas.height);
@@ -2067,9 +2100,9 @@ class VrApp {
       this._redrawActivePanel();
     }
     if (this.vrScreen) this.vrScreen.clearLifeSizePlane();
+    this._applyPlayerPanelPlacement(); // back upright once the plane clears
     if (this.screenMesh) {
-      this.screenMesh.material.map = this.player.texture;
-      this.screenMesh.material.needsUpdate = true;
+      this.vrScreen.setTexture(this.player.texture);
       // Back to the video frame: restore the video's own aspect fit.
       if (this.vrScreen) {
         this.vrScreen.setAspect(this.player.video.videoWidth, this.player.video.videoHeight);
@@ -2465,6 +2498,9 @@ class VrApp {
       if (state.toIndex >= 0) this._faceWant(ss, state.toIndex);
       this._updateLifeReadout(ss, state.photoIndex);
     }
+    // The panel tracks the life-size placement: floor-flat while a photo
+    // (and its fold strip) owns the screen plane, upright otherwise.
+    this._applyPlayerPanelPlacement();
   }
 
   // -------------------------------------------------------------------------

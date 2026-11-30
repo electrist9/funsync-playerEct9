@@ -173,6 +173,18 @@ describe('VRScreen floor-fold', () => {
     expect(screen._foldStrip.material.map).toBe(tex2);
   });
 
+  it('a lazily created strip samples the current texture, not the video one', () => {
+    // The strip is created at the first floor-fold, typically long after
+    // the slideshow swapped in its canvas texture — it must not fall back
+    // to the constructor's video texture.
+    const { screen, texture } = makeScreen();
+    const tex2 = { isTexture: true, version: 2 };
+    screen.setTexture(tex2);
+    screen.setLifeSizePlane(1.7, 1.4, 0.7, FOLD_A);
+    expect(screen._foldStrip.material.map).toBe(tex2);
+    expect(screen._foldStrip.material.map).not.toBe(texture);
+  });
+
   it('dispose removes the strip from the parent', () => {
     const { screen, parent } = makeScreen();
     screen.setLifeSizePlane(1.7, 1.4, 0.7, FOLD_A);
