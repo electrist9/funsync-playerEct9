@@ -9,3 +9,5 @@ httpx>=0.27.0
 yt-dlp>=2026.6.9  # remote-video resolve: page URL -> direct stream URL + headers
 numpy>=2.0  # funscript generation: audio onset/tempo + video motion analysis
 cryptography>=42.0.0  # --tls self-signed cert generation (WebXR needs a secure context)
+pillow>=13.0.0  # life-size slideshow: image decode for face/pose detection
+mediapipe>=1.1.1  # life-size slideshow: FaceLandmarker + PoseLandmarker (optional at runtime)
