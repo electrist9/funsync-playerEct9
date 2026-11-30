@@ -55,6 +55,12 @@ export class VRScreen {
     this.sphere = null;
     this.mode = { projection: 'flat', stereo: 'mono', fovDeg: 0 };
     this._tmp = new THREE.Vector3();
+
+    // Life-size override (VR slideshow): when set, the quad shows the
+    // slideshow canvas at a true-physical size (w × h metres) centred at
+    // (0, centerY, -_dist) — bypassing both the aspect-fit scaling and the
+    // bottom-edge pin. Null restores the normal layout.
+    this._life = null;
   }
 
   /** Set the shared source texture (video frame or slideshow canvas). */
@@ -105,7 +111,43 @@ export class VRScreen {
     this._applyQuad();
   }
 
+  /**
+   * Life-size override: place the quad at an absolute physical size
+   * (w × h metres) centred at world Y = centerY, at the current viewing
+   * distance. The aspect-fit scaling and bottom-pin are suspended until
+   * clearLifeSizePlane(). Called per frame by the slideshow tick while
+   * the life-size feature is active.
+   */
+  setLifeSizePlane(w, h, centerY) {
+    if (!(w > 0) || !(h > 0) || !Number.isFinite(centerY)) return;
+    this._life = { w, h, centerY };
+    this._applyQuad();
+  }
+
+  clearLifeSizePlane() {
+    if (!this._life) return;
+    this._life = null;
+    this._applyQuad();
+  }
+
+  /**
+   * The normal (non-life-size) flat-quad layout in metres: what the quad
+   * looks like right now if the life-size override is cleared. The
+   * slideshow uses it to blend a life-size photo in/out of the fitted
+   * picture when only one side of a transition has face data.
+   */
+  fitLayout() {
+    const w = 3.2 * this._ax * this._scale;
+    const h = 1.8 * this._ay * this._scale;
+    return { w, h, centerY: SCREEN_BOTTOM_Y + h / 2 };
+  }
+
   _applyQuad() {
+    if (this._life) {
+      this.quad.scale.set(this._life.w / 3.2, this._life.h / 1.8, 1);
+      this.quad.position.set(0, this._life.centerY, -this._dist);
+      return;
+    }
     const halfH = 0.9 * this._ay * this._scale; // visual half-height (m)
     this.quad.scale.set(this._ax * this._scale, this._ay * this._scale, 1);
     this.quad.position.set(0, SCREEN_BOTTOM_Y + halfH, -this._dist);

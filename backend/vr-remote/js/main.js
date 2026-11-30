@@ -52,6 +52,17 @@ const PLAYER_SETTINGS_KEY = 'funsync.vr.player-settings';
 // <user_data_dir>/environments/, see routes/vr_environments.py). Absent /
 // empty = plain grid background.
 const ENV_SETTINGS_KEY = 'funsync.vr.environment';
+// Life-size (原寸大) slideshow: the SS canvas the photos are composited on
+// (must match the SlideshowModel/Renderer sizes in _enableSlideshow) and the
+// eye-height setting ranges. Floor-anchored photos ignore the eye setting.
+const SS_CANVAS_W = 1280;
+const SS_CANVAS_H = 720;
+const EYE_HEIGHT_MIN = 1.2;   // manual eye height bounds (m)
+const EYE_HEIGHT_MAX = 2.2;
+const EYE_STEP_M = 0.05;
+const AUTO_EYE_MIN = 0.8;     // plausible XR-camera capture range (m)
+const AUTO_EYE_MAX = 2.5;
+const LIFE_PLANE_MAX_M = 4.0; // canvas quad guard: shrink mm-per-px past this
 // Player-panel auto-hide: after this much idle time during playback the
 // control panel fades fully out of view (see _updatePanelFade). The mesh
 // stays visible=true at opacity 0, which keeps it raycastable so aiming
@@ -187,6 +198,15 @@ class VrApp {
     // Slideshow inputs kept live so a variant switch can rebuild the model.
     this._ssCfg = null; // corner/sizeDenom/imageOrder/transition/background/preset/presets
     this._ssImageUrls = null; // image URLs of the running slideshow
+    // Life-size (原寸大) slideshow: per-photo face/pose metadata is fetched
+    // from /api/remote/slideshow/face/<token>/<index> and parked on the
+    // slideshow object (token = folder; map value null = not life-sizeable).
+    this._lifeSizeOn = true; // 🧍 toggle (persisted in player settings)
+    this._eyeMode = 'auto'; // 'auto' = capture HMD eye height once, 'manual'
+    this._eyeHeightM = 1.60; // manual eye height (m, persisted)
+    this._autoEyeY = null; // captured XR camera world Y (one capture, 0.8–2.5 m)
+    this._lifeSig = ''; // life-size readout gate (see the _cueSig pattern)
+    this._lifeShown = null; // smoothed current overlay { w, h, centerY }
     // Modal slideshow-folder picker (built with the player rig).
     this.folderPanel = null;
     this._fp = null; // picker state { path, parent, dirs, scroll, scrollTarget, loading, busy, error, current } while open
@@ -755,9 +775,12 @@ class VrApp {
     if (!x && !y) return;
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
     // Stick up (y negative) pushes the screen away, like physically
-    // shoving it; right grows it. Tilt depth scales the rate.
+    // shoving it; right grows it. Tilt depth scales the rate. While the
+    // life-size overlay owns the quad, its size comes from the detected
+    // person — freeze the scale axis so the two never fight (distance,
+    // which the overlay also honours, still works).
     const dist = clamp(this._screenDist - y * 0.04, SCREEN_DIST_MIN, SCREEN_DIST_MAX);
-    const scale = clamp(this._screenScale + x * 0.015, SCREEN_SCALE_MIN, SCREEN_SCALE_MAX);
+    const scale = this.vrScreen._life ? this._screenScale : clamp(this._screenScale + x * 0.015, SCREEN_SCALE_MIN, SCREEN_SCALE_MAX);
     if (dist === this._screenDist && scale === this._screenScale) return;
     this._screenDist = dist;
     this._screenScale = scale;
@@ -789,6 +812,7 @@ class VrApp {
   _resetScreenPlacement() {
     this._screenDist = DEFAULT_SCREEN_DIST;
     this._screenScale = DEFAULT_SCREEN_SCALE;
+    this._lifeShown = null; // a life-size quad re-snaps to its target now
     this._applyScreenPlacement();
     this._flushPlayerSave(); // a deliberate action: persist right away
     this.toast = { text: '距離・拡大率をデフォルトに戻しました', until: Date.now() + 2500 };
@@ -1167,6 +1191,11 @@ class VrApp {
     if (Number.isFinite(saved.screenScale)) {
       this._screenScale = Math.max(SCREEN_SCALE_MIN, Math.min(SCREEN_SCALE_MAX, saved.screenScale));
     }
+    if (typeof saved.lifeSize === 'boolean') this._lifeSizeOn = saved.lifeSize;
+    if (saved.eyeMode === 'auto' || saved.eyeMode === 'manual') this._eyeMode = saved.eyeMode;
+    if (Number.isFinite(saved.eyeHeightM)) {
+      this._eyeHeightM = Math.max(EYE_HEIGHT_MIN, Math.min(EYE_HEIGHT_MAX, saved.eyeHeightM));
+    }
   }
 
   _savePlayerSettings() {
@@ -1174,6 +1203,9 @@ class VrApp {
       localStorage.setItem(PLAYER_SETTINGS_KEY, JSON.stringify({
         screenDist: this._screenDist,
         screenScale: this._screenScale,
+        lifeSize: this._lifeSizeOn,
+        eyeMode: this._eyeMode,
+        eyeHeightM: this._eyeHeightM,
       }));
     } catch {
       // Storage full/blocked: placement simply stays session-only.
@@ -1734,7 +1766,10 @@ class VrApp {
     }
     if (this.slideshow) {
       ctx.fillStyle = '#7ea2ff';
-      ctx.fillText('📷 スライドショー', metaX, 84);
+      const chip = this._lifeSizeOn && this._lifeSig
+        ? `📷 スライドショー · 🧍${this._lifeSig}`
+        : '📷 スライドショー';
+      ctx.fillText(chip, metaX, 84);
     }
 
     // Seek bar: tap to jump, or hold the trigger and slide the ray to scrub.
@@ -1757,19 +1792,46 @@ class VrApp {
     ctx.fill();
 
     const playing = !this.player.paused;
-    // Button row: 8 base columns, +1 for the 🎢 variant picker when the
-    // video has more than one funscript. Columns split the width evenly;
+    // Button row: 7 base columns, +1 for the 🎢 variant picker when the
+    // video has more than one funscript, and — only while a slideshow runs
+    // — the 🧍 life-size toggle plus its eye-height controls (1 column in
+    // auto mode, −/value/＋ in manual). Columns split the width evenly;
     // drawButton shrinks long labels automatically.
     const hasVariant = this._variants.length > 1;
     const bh = 96;
     const gap = 10;
-    const cols = hasVariant ? 9 : 8;
-    const bw = Math.floor((W - 2 * SEEK_SIDE - gap * (cols - 1)) / cols);
-    const total = bw * cols + gap * (cols - 1);
-    const x0 = (W - total) / 2;
     const y0 = 152;
 
-    const mk = (id, label, onClick, disabled) => ({ x: 0, y: y0, w: bw, h: bh, id, label, onClick, disabled });
+    const mk = (id, label, onClick, disabled) => ({ x: 0, y: y0, w: 0, h: bh, id, label, onClick, disabled });
+    const toggleLife = () => {
+      this._lifeSizeOn = !this._lifeSizeOn;
+      const ss = this.slideshow;
+      // Turning it on for a slideshow that started with it off: kick the
+      // metadata prefetch going now (faceWant covers current/next per tick).
+      if (this._lifeSizeOn && ss && ss.faceToken && !ss.faceQueue.length && ss.faces.size === 0) {
+        for (let i = 0; i < ss.model.images.length; i++) ss.faceQueue.push(i);
+        this._facePump(ss);
+      }
+      this._schedulePlayerSave();
+      this.playerPanel.redraw();
+    };
+    const setEyeMode = (mode) => {
+      if (mode === this._eyeMode) return;
+      if (mode === 'manual') {
+        // Seed the manual value from what auto measured, snapped to a step.
+        const raw = Math.round(this._userEyeY() / EYE_STEP_M) * EYE_STEP_M;
+        this._eyeHeightM = Math.min(EYE_HEIGHT_MAX, Math.max(EYE_HEIGHT_MIN, raw));
+      }
+      this._eyeMode = mode;
+      this._schedulePlayerSave();
+      this.playerPanel.redraw();
+    };
+    const nudgeEye = (dir) => {
+      const raw = Math.round((this._eyeHeightM + dir * EYE_STEP_M) / EYE_STEP_M) * EYE_STEP_M;
+      this._eyeHeightM = Math.min(EYE_HEIGHT_MAX, Math.max(EYE_HEIGHT_MIN, raw));
+      this._schedulePlayerSave();
+      this.playerPanel.redraw();
+    };
     const buttons = [
       mk('back', '◀ ライブラリ', () => this._closePlayback()),
       mk('rew', '-10 秒', () => { this.player.seekBy(-10); this.playerPanel.redraw(); }),
@@ -1790,10 +1852,26 @@ class VrApp {
         : `🎢 ${this._activeVariant || ''}`.replace(/\s+$/, '');
       buttons.push(mk('variant', variantLabel, () => this._cycleVariant(), !!this._pendingVariant));
     }
+    if (this.slideshow) {
+      buttons.push(mk('life', this._lifeSizeOn ? '🧍 ON' : '🧍 OFF', toggleLife));
+      if (this._lifeSizeOn) {
+        if (this._eyeMode === 'auto') {
+          buttons.push(mk('eye', '👁 自動', () => setEyeMode('manual')));
+        } else {
+          buttons.push(mk('eyeDown', '−', () => nudgeEye(-1), this._eyeHeightM <= EYE_HEIGHT_MIN));
+          buttons.push(mk('eye', `👁 ${this._eyeHeightM.toFixed(2)}m`, () => setEyeMode('auto')));
+          buttons.push(mk('eyeUp', '＋', () => nudgeEye(1), this._eyeHeightM >= EYE_HEIGHT_MAX));
+        }
+      }
+    }
     // Projection override stays at the right edge, matching the header label.
     buttons.push(mk('projection', overrideButtonLabel(this.vrOverride),
       () => this._cycleProjectionOverride()));
-    buttons.forEach((r, i) => { r.x = x0 + i * (bw + gap); });
+    const cols = buttons.length;
+    const bw = Math.floor((W - 2 * SEEK_SIDE - gap * (cols - 1)) / cols);
+    const total = bw * cols + gap * (cols - 1);
+    const x0 = (W - total) / 2;
+    buttons.forEach((r, i) => { r.x = x0 + i * (bw + gap); r.w = bw; });
 
     for (const r of buttons) drawButton(ctx, r, this.playerPanel, { fontSize: 30 });
     // Seek strip first so a stray overlap can never steal a button press
@@ -1928,12 +2006,42 @@ class VrApp {
       texture.colorSpace = THREE.SRGBColorSpace;
       texture.minFilter = THREE.LinearFilter;
       texture.magFilter = THREE.LinearFilter;
-      this.slideshow = { model, renderer, texture };
+      this.slideshow = {
+        model,
+        renderer,
+        texture,
+        faceToken: listing.token || '',
+        // The face endpoint indexes the SERVER listing while the model works
+        // on the arranged (possibly shuffled) URL list — faceIdx maps a model
+        // index back to the listing index; null for anything unmatched.
+        faceIdx: model.images.map((u) => {
+          const i = imageUrls.indexOf(u);
+          return i >= 0 ? i : null;
+        }),
+        faces: new Map(),
+        facePending: new Set(),
+        faceQueue: [],
+        // Bumped whenever the model arrangement changes so in-flight fetches
+        // mapped to the OLD indices are dropped instead of poisoning keys.
+        epoch: 0,
+      };
 
       // Prime the visible photo plus the next one before swapping screens.
       const first = model.frame(this.player.currentTime);
       renderer.loadImage(model.images, first.photoIndex);
       renderer.loadImage(model.images, first.toIndex >= 0 ? first.toIndex : first.photoIndex);
+
+      // Life-size: face/pose metadata per photo, fetched on demand (current
+      // and next first, then the rest sequentially; the server caches every
+      // result — including "no usable single person" — in faces.db). A new
+      // token means a new folder: the old per-photo results die with it.
+      const ss = this.slideshow;
+      if (this._lifeSizeOn && ss.faceToken) {
+        this._faceWant(ss, first.photoIndex);
+        this._faceWant(ss, first.toIndex >= 0 ? first.toIndex : first.photoIndex);
+        for (let i = 0; i < model.images.length; i++) ss.faceQueue.push(i);
+        this._facePump(ss);
+      }
 
       this.screenMesh.material.map = texture;
       this.screenMesh.material.needsUpdate = true;
@@ -1952,6 +2060,13 @@ class VrApp {
     if (!this.slideshow) return;
     this.slideshow.texture.dispose();
     this.slideshow = null;
+    // Drop the life-size overlay and any in-flight face metadata.
+    this._lifeShown = null;
+    if (this._lifeSig) {
+      this._lifeSig = '';
+      this._redrawActivePanel();
+    }
+    if (this.vrScreen) this.vrScreen.clearLifeSizePlane();
     if (this.screenMesh) {
       this.screenMesh.material.map = this.player.texture;
       this.screenMesh.material.needsUpdate = true;
@@ -1959,6 +2074,172 @@ class VrApp {
       if (this.vrScreen) {
         this.vrScreen.setAspect(this.player.video.videoWidth, this.player.video.videoHeight);
       }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Life-size slideshow (原寸大): face/pose metadata + true-scale placement
+  // -------------------------------------------------------------------------
+
+  /** Request one photo's face/pose metadata (deduped; ≤2 requests in flight). */
+  _faceWant(ss, idx) {
+    if (!ss || !ss.faceToken || !(idx >= 0)) return;
+    const li = ss.faceIdx ? ss.faceIdx[idx] : idx; // model index → listing index
+    if (li === null || li === undefined || li < 0) return;
+    if (ss.faces.has(idx) || ss.facePending.has(idx)) return;
+    ss.facePending.add(idx);
+    const ep = ss.epoch;
+    fetch(`/api/remote/slideshow/face/${ss.faceToken}/${li}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((j) => {
+        if (this.slideshow !== ss || ss.epoch !== ep) return; // rebuilt/abandoned
+        ss.facePending.delete(idx);
+        ss.faces.set(idx, j && j.found ? j : null);
+        this._facePump(ss);
+      })
+      .catch(() => {
+        if (this.slideshow !== ss || ss.epoch !== ep) return; // rebuilt/abandoned
+        ss.facePending.delete(idx);
+        ss.faces.set(idx, null);
+        this._facePump(ss);
+      });
+  }
+
+  /** Keep the sequential prefetch of the remaining photos topped up. */
+  _facePump(ss) {
+    if (!ss || this.slideshow !== ss) return;
+    while (ss.facePending.size < 2 && ss.faceQueue.length) {
+      const i = ss.faceQueue.shift();
+      if (!ss.faces.has(i) && !ss.facePending.has(i)) this._faceWant(ss, i);
+    }
+  }
+
+  /** The user's eye height (m) for eye-anchored photos. */
+  _userEyeY() {
+    if (this._eyeMode === 'manual') return this._eyeHeightM;
+    if (!Number.isFinite(this._autoEyeY)) {
+      let y = 1.6;
+      try {
+        const cam = this.renderer.xr.isPresenting ? this.renderer.xr.getCamera() : this.camera;
+        const wy = cam.matrixWorld.elements[13];
+        if (Number.isFinite(wy) && wy >= AUTO_EYE_MIN && wy <= AUTO_EYE_MAX) y = wy;
+      } catch {
+        // pose hiccup: fall back to a plausible standing height.
+      }
+      this._autoEyeY = y; // captured once per session, then fixed
+    }
+    return this._autoEyeY;
+  }
+
+  /**
+   * Life-size plane geometry for photo #idx from the server's face/pose
+   * payload, or null when the photo has no usable single person (none,
+   * multiple faces, or missing detection data). The payload is in original
+   * photo pixels while the slideshow canvas contain-fits the photo into
+   * SS_CANVAS_W × SS_CANVAS_H — the quad shows the WHOLE canvas including
+   * the letterbox, so its size divides through the contain scale to keep
+   * the photo portion at true physical size. The anchor then places the
+   * detected feet on the world floor (floor) or the eyes at the user's
+   * eye height (eye).
+   */
+  _lifeGeometry(ss, idx) {
+    const f = idx >= 0 ? ss.faces.get(idx) : null;
+    if (!f || !f.found || !(f.mm_per_px > 0) || !(f.w > 0) || !(f.h > 0)) return null;
+    const s = Math.min(SS_CANVAS_W / f.w, SS_CANVAS_H / f.h);
+    if (!(s > 0)) return null;
+    const mmpp = f.mm_per_px / s; // millimetres per CANVAS pixel
+    let w = (SS_CANVAS_W * mmpp) / 1000;
+    let h = (SS_CANVAS_H * mmpp) / 1000;
+    const big = Math.max(w, h);
+    if (big > LIFE_PLANE_MAX_M) {
+      // A 9:16 portrait at true size would tower ~5 m — shrink the whole
+      // canvas quad instead of clipping the person out of the room.
+      const k = LIFE_PLANE_MAX_M / big;
+      w *= k;
+      h *= k;
+    }
+    const offy = (SS_CANVAS_H - f.h * s) / 2;
+    const floor = f.anchor === 'floor' && Number.isFinite(f.sole_y);
+    let centerY;
+    if (floor) {
+      const ySole = offy + f.sole_y * s; // canvas row of the feet
+      centerY = (ySole / SS_CANVAS_H) * h - h / 2; // feet land on world Y=0
+    } else if (Number.isFinite(f.eye_y)) {
+      const yEye = offy + f.eye_y * s;
+      centerY = this._userEyeY() - h / 2 + (yEye / SS_CANVAS_H) * h;
+    } else {
+      return null;
+    }
+    return { w, h, centerY, height_mm: f.height_mm, anchor: floor ? 'floor' : 'eye' };
+  }
+
+  /**
+   * Drive the life-size overlay from the current slideshow frame: lerp the
+   * two photos' planes across a transition (a side without face data blends
+   * through the normal fit quad), then ease toward the target so photo
+   * switches, eye-height edits, and distance changes never snap. When
+   * neither side has face data the quad reverts to its fitted layout.
+   */
+  _updateLifeSize(ss, state) {
+    const screen = this.vrScreen;
+    if (!screen) return;
+    // Keep the playhead's neighbourhood fresh even mid-seek.
+    this._faceWant(ss, state.photoIndex);
+    if (state.toIndex >= 0) this._faceWant(ss, state.toIndex);
+    const aG = this._lifeGeometry(ss, state.photoIndex);
+    const transitioning = state.transition && state.toIndex >= 0;
+    const bG = transitioning ? this._lifeGeometry(ss, state.toIndex) : null;
+    if (!aG && !bG) {
+      if (screen._life) {
+        screen.clearLifeSizePlane();
+        this._lifeShown = null;
+      }
+      this._updateLifeReadout(aG);
+      return;
+    }
+    const fit = screen.fitLayout();
+    const from = aG || fit;
+    const to = transitioning ? (bG || fit) : null;
+    let target;
+    if (to) {
+      const p = Math.max(0, Math.min(1, state.progress || 0));
+      target = {
+        w: from.w + (to.w - from.w) * p,
+        h: from.h + (to.h - from.h) * p,
+        centerY: from.centerY + (to.centerY - from.centerY) * p,
+      };
+    } else {
+      target = { w: from.w, h: from.h, centerY: from.centerY };
+    }
+    const cur = this._lifeShown;
+    if (cur) {
+      const k = 0.15; // exponential ease per frame: smooth switches
+      target = {
+        w: cur.w + (target.w - cur.w) * k,
+        h: cur.h + (target.h - cur.h) * k,
+        centerY: cur.centerY + (target.centerY - cur.centerY) * k,
+      };
+    }
+    this._lifeShown = target;
+    screen.setLifeSizePlane(target.w, target.h, target.centerY);
+    this._updateLifeReadout(aG);
+  }
+
+  /**
+   * Panel readout for the current photo's life-size state. Only redraws
+   * when the string changes — same _cueSig trick as the subtitles.
+   */
+  _updateLifeReadout(g) {
+    let sig;
+    if (!this.slideshow || !this._lifeSizeOn) sig = '';
+    else if (!g) sig = '対象外';
+    else {
+      const cm = Number.isFinite(g.height_mm) && g.height_mm > 0 ? ` 約${Math.round(g.height_mm / 10)}cm` : '';
+      sig = `${cm} · ${g.anchor === 'floor' ? '床接地' : '目線'}`;
+    }
+    if (sig !== this._lifeSig) {
+      this._lifeSig = sig;
+      this._redrawActivePanel();
     }
   }
 
@@ -2051,6 +2332,36 @@ class VrApp {
       }
       // Same renderer + screen texture: only the schedule changes. Warm the
       // photos around the current playhead before the next tick composites.
+      // Face metadata is keyed by model index and the new variant may arrange
+      // the same photos differently (shuffle re-seeds): remap those keys
+      // through the listing index, bump the epoch so in-flight fetches for
+      // the old arrangement are dropped, and re-queue the misses.
+      ss.epoch += 1;
+      const prevIdx = ss.faceIdx || [];
+      ss.faceIdx = model.images.map((u) => {
+        const i = (this._ssImageUrls || []).indexOf(u);
+        return i >= 0 ? i : null;
+      });
+      const listToModel = new Map();
+      ss.faceIdx.forEach((li, mi) => {
+        if (li !== null && li !== undefined) listToModel.set(li, mi);
+      });
+      const remapped = new Map();
+      ss.faces.forEach((j, mi) => {
+        const li = prevIdx[mi];
+        if (li === null || li === undefined) return;
+        const nmi = listToModel.get(li);
+        if (nmi !== undefined) remapped.set(nmi, j);
+      });
+      ss.faces = remapped;
+      ss.facePending = new Set();
+      ss.faceQueue = [];
+      if (this._lifeSizeOn && ss.faceToken) {
+        for (let mi = 0; mi < model.images.length; mi++) {
+          if (!remapped.has(mi)) ss.faceQueue.push(mi);
+        }
+        this._facePump(ss);
+      }
       ss.model = model;
       const st = model.frame(this.player.currentTime);
       ss.renderer.loadImage(model.images, st.photoIndex);
@@ -2078,6 +2389,17 @@ class VrApp {
     if (nextSwitch !== undefined && nextSwitch - this.player.currentTime < 2) {
       const upcoming = model.frame(Math.min(nextSwitch + 0.01, model.switchTimes[model.switchTimes.length - 1] + 1));
       renderer.loadImage(model.images, upcoming.toIndex >= 0 ? upcoming.toIndex : upcoming.photoIndex);
+    }
+    // Life-size overlay rides the same composite: the canvas quad gets a
+    // true-physical placement (or reverts to the fitted layout) per frame.
+    if (this._lifeSizeOn) {
+      this._updateLifeSize(this.slideshow, state);
+    } else {
+      if (this.vrScreen && this.vrScreen._life) {
+        this.vrScreen.clearLifeSizePlane();
+        this._lifeShown = null;
+      }
+      if (this._lifeSig) this._updateLifeReadout(null);
     }
   }
 
