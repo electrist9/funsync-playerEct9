@@ -1815,8 +1815,9 @@ class VrApp {
     // Button row: 7 base columns, +1 for the 🎢 variant picker when the
     // video has more than one funscript, and — only while a slideshow runs
     // — the 🧍 life-size toggle plus its eye-height controls (1 column in
-    // auto mode, −/value/＋ in manual). Columns split the width evenly;
-    // drawButton shrinks long labels automatically.
+    // auto mode; in manual the −/＋ steppers are narrow fixed-width chips
+    // beside one normal column for the value, so manual mode no longer
+    // costs two extra full columns). drawButton shrinks labels.
     const hasVariant = this._variants.length > 1;
     const bh = 96;
     const gap = 10;
@@ -1879,9 +1880,14 @@ class VrApp {
         if (this._eyeMode === 'auto') {
           buttons.push(mk('eye', '👁 自動', () => setEyeMode('manual')));
         } else {
-          buttons.push(mk('eyeDown', '−', () => nudgeEye(-1), this._eyeHeightM <= EYE_HEIGHT_MIN));
+          const step = (id, label, onClick, disabled) => {
+            const r = mk(id, label, onClick, disabled);
+            r.narrow = true; // stepper chips: fixed slim width, see layout below
+            return r;
+          };
+          buttons.push(step('eyeDown', '−', () => nudgeEye(-1), this._eyeHeightM <= EYE_HEIGHT_MIN));
           buttons.push(mk('eye', `👁 ${this._eyeHeightM.toFixed(2)}m`, () => setEyeMode('auto')));
-          buttons.push(mk('eyeUp', '＋', () => nudgeEye(1), this._eyeHeightM >= EYE_HEIGHT_MAX));
+          buttons.push(step('eyeUp', '＋', () => nudgeEye(1), this._eyeHeightM >= EYE_HEIGHT_MAX));
         }
       }
     }
@@ -1889,10 +1895,16 @@ class VrApp {
     buttons.push(mk('projection', overrideButtonLabel(this.vrOverride),
       () => this._cycleProjectionOverride()));
     const cols = buttons.length;
-    const bw = Math.floor((W - 2 * SEEK_SIDE - gap * (cols - 1)) / cols);
-    const total = bw * cols + gap * (cols - 1);
-    const x0 = (W - total) / 2;
-    buttons.forEach((r, i) => { r.x = x0 + i * (bw + gap); r.w = bw; });
+    const narrowW = 56;
+    const nNarrow = buttons.filter((r) => r.narrow).length;
+    const bw = Math.floor((W - 2 * SEEK_SIDE - gap * (cols - 1) - nNarrow * narrowW) / (cols - nNarrow));
+    const total = bw * (cols - nNarrow) + narrowW * nNarrow + gap * (cols - 1);
+    let bx = (W - total) / 2;
+    for (const r of buttons) {
+      r.x = bx;
+      r.w = r.narrow ? narrowW : bw;
+      bx += r.w + gap;
+    }
 
     for (const r of buttons) drawButton(ctx, r, this.playerPanel, { fontSize: 30 });
     // Seek strip first so a stray overlap can never steal a button press
