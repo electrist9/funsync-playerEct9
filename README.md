@@ -63,6 +63,7 @@ A local desktop video player with device synchronization for funscript playback.
 - Square 1:1 cover art in a 4-column grid
 - **360° photo environments** — drop equirectangular JPG/PNG panoramas into the `environments` folder in FunSync's data folder, then pick one via the 🌄 button in the library header (thumbnail picker with a "none / grid floor" option); your choice is remembered
 - **Environment viewpoint** — with no controller ray on a panel, **right thumbstick left/right** pans the panorama in 30° steps
+- **Life-size slideshow (🧍)** — one person per photo is face/body-detected on the PC (MediaPipe; results cached in `faces.db`) and the photo is shown at **true physical size** on the VR screen. With feet in frame it stands **anchored to the floor** plus an estimated-height readout; face-only shots use eye height. Multi-person and no-face photos keep the normal fit display. HMD eye height can be **auto** (your eye level at session start) or **manual** (👁 button, 1.20–2.20 m in 0.05 m steps) — pick manual when seated. The detection packages (mediapipe / pillow) are optional; without them it falls back to fit display automatically
 
 ### EroScripts Integration
 - Search and download community funscripts from within the app
