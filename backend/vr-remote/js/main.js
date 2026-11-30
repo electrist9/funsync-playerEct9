@@ -1812,17 +1812,22 @@ class VrApp {
     ctx.fill();
 
     const playing = !this.player.paused;
-    // Button row: 7 base columns, +1 for the 🎢 variant picker when the
-    // video has more than one funscript, and — only while a slideshow runs
-    // — the 🧍 life-size toggle plus its eye-height control (auto: one
-    // 「👁 自動」 button; manual: one column stacking ＋ / value / −).
-    // Either eye mode costs exactly one column. drawButton shrinks labels.
+    // Button row: a FIXED 11-slot grid — each button keeps its slot, and
+    // with it its position and width, in every state. Slots with no
+    // function stay blank and get filled when needed (🎢 variant picker,
+    // 🧍 life-size toggle, 👁 eye control). Manual eye mode stacks
+    // ＋/value/− inside the single eye slot. drawButton shrinks labels.
     const hasVariant = this._variants.length > 1;
     const bh = 96;
     const gap = 10;
     const y0 = 152;
+    const SLOT = {
+      back: 0, rew: 1, playpause: 2, fwd: 3, mute: 4, slideshow: 5,
+      folder: 6, variant: 7, life: 8, eye: 9, projection: 10,
+    };
+    const SLOT_COUNT = 11;
 
-    const mk = (id, label, onClick, disabled) => ({ x: 0, y: y0, w: 0, h: bh, id, label, onClick, disabled });
+    const mk = (slot, id, label, onClick, disabled) => ({ slot, x: 0, y: y0, w: 0, h: bh, id, label, onClick, disabled });
     const toggleLife = () => {
       this._lifeSizeOn = !this._lifeSizeOn;
       const ss = this.slideshow;
@@ -1854,34 +1859,34 @@ class VrApp {
       this.playerPanel.redraw();
     };
     const buttons = [
-      mk('back', '◀ ライブラリ', () => this._closePlayback()),
-      mk('rew', '-10 秒', () => { this.player.seekBy(-10); this.playerPanel.redraw(); }),
-      mk('playpause', playing ? '⏸ 一時停止' : '▶ 再生', () => { this.player.toggle(); this.playerPanel.redraw(); }),
-      mk('fwd', '+10 秒', () => { this.player.seekBy(10); this.playerPanel.redraw(); }),
-      mk('mute', audioModeLabel(this.player.audioMode), () => { this.player.cycleAudioMode(); this.playerPanel.redraw(); }),
-      mk('slideshow', this.slideshow ? 'SS 停止' : 'SS 開始',
+      mk(SLOT.back, 'back', '◀ ライブラリ', () => this._closePlayback()),
+      mk(SLOT.rew, 'rew', '-10 秒', () => { this.player.seekBy(-10); this.playerPanel.redraw(); }),
+      mk(SLOT.playpause, 'playpause', playing ? '⏸ 一時停止' : '▶ 再生', () => { this.player.toggle(); this.playerPanel.redraw(); }),
+      mk(SLOT.fwd, 'fwd', '+10 秒', () => { this.player.seekBy(10); this.playerPanel.redraw(); }),
+      mk(SLOT.mute, 'mute', audioModeLabel(this.player.audioMode), () => { this.player.cycleAudioMode(); this.playerPanel.redraw(); }),
+      mk(SLOT.slideshow, 'slideshow', this.slideshow ? 'SS 停止' : 'SS 開始',
         () => this._toggleSlideshow(),
         !this._canSlideshow()),
       // Slideshow folder picker (the folder is global; the picker restarts
       // a running slideshow after a change).
-      mk('folder', '📷フォルダ', () => this._openFolderPicker(),
+      mk(SLOT.folder, 'folder', '📷フォルダ', () => this._openFolderPicker(),
         !(this.slideshow || this._canSlideshow())),
     ];
     if (hasVariant) {
       const variantLabel = this._pendingVariant
         ? '🎢 切替中…'
         : `🎢 ${this._activeVariant || ''}`.replace(/\s+$/, '');
-      buttons.push(mk('variant', variantLabel, () => this._cycleVariant(), !!this._pendingVariant));
+      buttons.push(mk(SLOT.variant, 'variant', variantLabel, () => this._cycleVariant(), !!this._pendingVariant));
     }
     if (this.slideshow) {
-      buttons.push(mk('life', this._lifeSizeOn ? '🧍 ON' : '🧍 OFF', toggleLife));
+      buttons.push(mk(SLOT.life, 'life', this._lifeSizeOn ? '🧍 ON' : '🧍 OFF', toggleLife));
       if (this._lifeSizeOn) {
         if (this._eyeMode === 'auto') {
-          buttons.push(mk('eye', '👁 自動', () => setEyeMode('manual')));
+          buttons.push(mk(SLOT.eye, 'eye', '👁 自動', () => setEyeMode('manual')));
         } else {
           const step = (id, label, onClick, disabled) => {
-            const r = mk(id, label, onClick, disabled);
-            r.stacked = true; // ＋ / value / − share one column (see layout)
+            const r = mk(SLOT.eye, id, label, onClick, disabled);
+            r.stacked = true; // ＋ / value / − share the eye slot (see layout)
             return r;
           };
           buttons.push(step('eyeUp', '＋', () => nudgeEye(1), this._eyeHeightM >= EYE_HEIGHT_MAX));
@@ -1890,36 +1895,30 @@ class VrApp {
         }
       }
     }
-    // Projection override stays at the right edge, matching the header label.
-    buttons.push(mk('projection', overrideButtonLabel(this.vrOverride),
+    // Projection override keeps the rightmost slot in every state.
+    buttons.push(mk(SLOT.projection, 'projection', overrideButtonLabel(this.vrOverride),
       () => this._cycleProjectionOverride()));
-    // Columns left→right, all normal width; a stacked run is ONE column
-    // whose chips split the row height (manual eye control: ＋/value/−).
-    const cols = [];
-    for (let i = 0; i < buttons.length; i += 1) {
-      if (buttons[i].stacked && i > 0 && buttons[i - 1].stacked) continue; // same column
-      cols.push(i);
-    }
-    const bw = Math.floor((W - 2 * SEEK_SIDE - gap * (cols.length - 1)) / cols.length);
-    const total = bw * cols.length + gap * (cols.length - 1);
+    // Fixed grid: slot s always sits at the same x with the same width,
+    // whether or not it currently holds a button (empty slots stay blank).
+    // Stacked chips split one slot's height (manual eye: ＋/value/−).
+    const bw = Math.floor((W - 2 * SEEK_SIDE - gap * (SLOT_COUNT - 1)) / SLOT_COUNT);
+    const x0 = (W - (bw * SLOT_COUNT + gap * (SLOT_COUNT - 1))) / 2;
     const stackGap = 4;
-    let bx = (W - total) / 2;
-    for (const i of cols) {
-      const head = buttons[i];
-      if (head.stacked) {
-        let run = 1;
-        while (i + run < buttons.length && buttons[i + run].stacked) run += 1;
-        const chipH = Math.floor((bh - (run - 1) * stackGap) / run);
-        for (let k = 0; k < run; k += 1) {
-          const r = buttons[i + k];
-          r.x = bx; r.w = bw;
-          r.y = y0 + k * (chipH + stackGap);
-          r.h = chipH;
-        }
-      } else {
-        head.x = bx; head.w = bw;
+    const stackN = {};
+    for (const r of buttons) {
+      if (r.stacked) stackN[r.slot] = (stackN[r.slot] || 0) + 1;
+    }
+    const stackK = {};
+    for (const r of buttons) {
+      r.x = x0 + r.slot * (bw + gap);
+      r.w = bw;
+      if (r.stacked) {
+        const n = stackN[r.slot];
+        const chipH = Math.floor((bh - (n - 1) * stackGap) / n);
+        const k = stackK[r.slot] === undefined ? (stackK[r.slot] = 0) : (stackK[r.slot] += 1);
+        r.y = y0 + k * (chipH + stackGap);
+        r.h = chipH;
       }
-      bx += bw + gap;
     }
 
     for (const r of buttons) drawButton(ctx, r, this.playerPanel, { fontSize: r.stacked ? 24 : 30 });
