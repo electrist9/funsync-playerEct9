@@ -7,9 +7,12 @@ PoseLandmarker. mediapipe/pillow are optional dependencies imported
 lazily: when they (or the model files) are unavailable every public
 function degrades to `available: false` instead of breaking the server.
 
-Policy (project decision): a photo with multiple faces (or multiple
-pose persons) is treated as a NO-FACE photo — life-size display only
-applies to single-person photos.
+Policy (project decision): a photo with two or more detected faces is
+treated as a NO-FACE ("multiple") photo — life-size display only applies
+to single-person photos. Full/upper-body verdicts follow FSVG: a pose
+sole_y only counts when it passes the sole-validity gates (below the
+eyes, same person as the face, plausible hip/crown anatomy), so
+half-body photos with extrapolated feet stay upper-body.
 
 Results are cached in a small SQLite database (persistent: detection
 costs ~0.5-1.5 s per photo and a library can hold 50k photos). Negative
@@ -34,10 +37,13 @@ from .paths import get_user_data_dir
 log = logging.getLogger(__name__)
 
 # Bump when the detection pipeline changes so stale rows are recomputed.
-FACE_DETECT_VERSION = 1
+# v2: FSVG-parity sole validity gates + yaw-corrected pupil distance.
+FACE_DETECT_VERSION = 2
 
-# Long side of the image fed to MediaPipe (FSVG uses 3072). Detection
-# coordinates are converted back to original-image pixels afterwards.
+# Long side of the image fed to MediaPipe. FSVG detects at full resolution;
+# we cap at 3072 for memory/speed on huge upscaled photos (probe: verdicts
+# match FSVG either way, heights within a few %). Detection coordinates are
+# converted back to original-image pixels afterwards.
 MAX_DETECT_SIDE = 3072
 # FSVG multi-stage thresholds.
 TILE_MIN_SIDE = 1024
@@ -160,7 +166,7 @@ def _get_landmarkers():
         pose_opts = vision.PoseLandmarkerOptions(
             base_options=mp_python.BaseOptions(model_asset_path=pose_model),
             running_mode=vision.RunningMode.IMAGE,
-            num_poses=2,
+            num_poses=1,  # FSVG: sole info always from the primary person
             min_pose_detection_confidence=MIN_FACE_CONF,
             min_pose_presence_confidence=MIN_FACE_CONF,
             min_tracking_confidence=MIN_FACE_CONF,
@@ -246,8 +252,14 @@ def _face_from_landmarks(lms, off_x: float, off_y: float, w: int, h: int):
         roll -= 180
     elif roll < -90:
         roll += 180
+    # yaw estimate (FSVG _measure): iris-center horizontal distance vs depth
+    # delta; normalized landmark z shares the x scale so this is dimensionless.
+    dxn = lms[IRIS_CENTER_B].x - lms[IRIS_CENTER_A].x
+    dzn = lms[IRIS_CENTER_B].z - lms[IRIS_CENTER_A].z
+    yaw = math.degrees(math.atan2(dzn, dxn)) if (abs(dxn) > 1e-9 or abs(dzn) > 1e-9) else 0.0
     return {
         "pupil_px": pupil,
+        "yaw_deg": yaw,
         "eye_x": (ax + bx) / 2.0,
         "eye_y": (ay + by) / 2.0,
         "roll_deg": roll,
@@ -306,42 +318,60 @@ def _landmark_visible(lm, min_vis):
     return v is None or v >= min_vis
 
 
-def _pose_persons(pose_lm, arr):
-    """PoseLandmarker over the full image. Returns list of person dicts:
-    {nose_x, nose_y, sole_y|None, bbox|None} in detection-px coords.
-    Results come back as PoseLandmarkerResult.pose_landmarks: one landmark
-    list per person."""
+def _pose_info(pose_lm, arr):
+    """PoseLandmarker over the full image (single person, like FSVG).
+    Returns {nose_x, nose_y, hip_cy, sole_y, bbox} in detection-px coords,
+    or None when no pose is detected. FSVG semantics: sole_y is the max y
+    of visible foot landmarks; hip/nose carry no visibility gate because
+    they feed the sole-validity checks, not the sole itself."""
     res = pose_lm.detect(_mp_image(_mp_mod, arr))
+    if not res.pose_landmarks:
+        return None
+    lms = res.pose_landmarks[0]
+    if len(lms) <= max(FOOT_LMS) or len(lms) <= POSE_NOSE:
+        return None
     w = arr.shape[1]
     h = arr.shape[0]
-    persons = []
-    for lms in res.pose_landmarks:
-        if len(lms) <= max(FOOT_LMS) or len(lms) <= POSE_NOSE:
-            continue
-        nose = lms[POSE_NOSE]
-        v = _lm_vis(nose)
-        if (v is not None and v < MIN_FACE_CONF) or not (0.0 <= nose.x <= 1.0 and 0.0 <= nose.y <= 1.0):
-            continue
-        pts = [(lms[i].x * w, lms[i].y * h) for i in range(len(lms)) if _landmark_visible(lms[i], FOOT_VIS_MIN)]
-        bbox = None
-        if pts:
-            xs = [p[0] for p in pts]
-            ys = [p[1] for p in pts]
-            bbox = (min(xs), min(ys), max(xs), max(ys))
-        sole_y = None
-        for i in FOOT_LMS:
-            lm = lms[i]
-            if _landmark_visible(lm, FOOT_VIS_MIN):
-                y = lm.y * h
-                if sole_y is None or y > sole_y:
-                    sole_y = y
-        persons.append({
-            "nose_x": nose.x * w,
-            "nose_y": nose.y * h,
-            "sole_y": sole_y,
-            "bbox": bbox,
-        })
-    return persons
+    nose = lms[POSE_NOSE]
+    pts = [(lms[i].x * w, lms[i].y * h) for i in range(len(lms)) if _landmark_visible(lms[i], FOOT_VIS_MIN)]
+    bbox = None
+    if pts:
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        bbox = (min(xs), min(ys), max(xs), max(ys))
+    sole_y = None
+    for i in FOOT_LMS:
+        lm = lms[i]
+        if _landmark_visible(lm, FOOT_VIS_MIN):
+            y = lm.y * h
+            if sole_y is None or y > sole_y:
+                sole_y = y
+    hips = [lms[i].y * h for i in (POSE_HIP_L, POSE_HIP_R) if i < len(lms)]
+    return {
+        "nose_x": nose.x * w,
+        "nose_y": nose.y * h,
+        "hip_cy": sum(hips) / len(hips) if hips else None,
+        "sole_y": sole_y,
+        "bbox": bbox,
+    }
+
+
+def _sole_valid(sole_y, eye_x, eye_y, face_h, nose_x, nose_y, hip_cy, crown_y):
+    """FSVG sole-validity gates (server/indexer.py 妥当性1/2/3, MIT):
+    (1) the sole must sit below the eyes by at least half a face height;
+    (2) the pose nose must belong to the main face (within 2 face heights
+    of its eye midpoint — rejects pose matched to another person);
+    (3) hip->sole over crown->sole must be 0.35-0.65 (half-body photos
+    with pose feet hallucinated down to the frame bottom fail this).
+    All coordinates in the same (original) pixel space."""
+    if sole_y <= eye_y + 0.5 * face_h:
+        return False
+    if nose_x is not None and math.hypot(nose_x - eye_x, nose_y - eye_y) > 2.0 * face_h:
+        return False
+    if crown_y is not None and hip_cy is not None:
+        if not 0.35 <= (sole_y - hip_cy) / (sole_y - crown_y) <= 0.65:
+            return False
+    return True
 
 
 _mp_mod = None  # set inside detect_photo() so _mp_image has the module
@@ -478,17 +508,13 @@ def detect_photo(image_path: str) -> dict:
             return {"found": False, "available": False}
         arr, det_w, det_h, k = _downscale(arr, orig_w, orig_h)
 
-        persons = []
+        pose = None
         try:
-            persons = _pose_persons(pose_lm, arr)
+            pose = _pose_info(pose_lm, arr)
         except Exception:
             log.exception("pose detection failed: %s", image_path)
-        if len(persons) >= 2:
-            payload = {"found": False, "available": True, "method": "multiple"}
-            _cache_put(hkey, image_path, st.st_mtime_ns, st.st_size, payload)
-            return payload
 
-        face, method = _find_single_face(face_lm, arr, persons)
+        face, method = _find_single_face(face_lm, arr, pose)
         if face is None:
             payload = {"found": False, "available": True, "method": method or "none"}
             _cache_put(hkey, image_path, st.st_mtime_ns, st.st_size, payload)
@@ -509,16 +535,20 @@ def detect_photo(image_path: str) -> dict:
     crown_y = orig(crown) if crown is not None else None
     roll_deg = round(face["roll_deg"], 1)
 
-    # sole: use the single pose person whose nose is closest to the face
+    # sole: trusted only when it passes FSVG's sole-validity gates —
+    # half-body photos whose pose feet are hallucinated down to the frame
+    # bottom stay eye-anchored ("upper body") there, like in FSVG.
     sole_y = None
-    if persons:
+    if pose is not None and pose["sole_y"] is not None:
         fx0, fy0, fx1, fy1 = face["bbox"]
-        fcx, fcy = (fx0 + fx1) / 2, (fy0 + fy1) / 2
-        best = min(persons, key=lambda p: math.hypot(p["nose_x"] - fcx, p["nose_y"] - fcy))
-        if best["sole_y"] is not None:
-            sole_y = orig(best["sole_y"])
+        face_h = orig(fy1 - fy0)
+        cand = orig(pose["sole_y"])
+        hip = orig(pose["hip_cy"]) if pose["hip_cy"] is not None else None
+        if _sole_valid(cand, eye_x, eye_y, face_h,
+                       orig(pose["nose_x"]), orig(pose["nose_y"]), hip, crown_y):
+            sole_y = cand
 
-    mmpp = photo_scale.mm_per_px(pupil_px, 0.0)
+    mmpp = photo_scale.mm_per_px(pupil_px, face.get("yaw_deg", 0.0))
     mmpp, clamped = photo_scale.clamp_mm_per_px(orig_w, orig_h, mmpp)
     plane = photo_scale.plane_size_m(orig_w, orig_h, mmpp)
     h_mm = photo_scale.height_mm(crown_y, sole_y, mmpp)
@@ -553,7 +583,7 @@ def detect_photo(image_path: str) -> dict:
     return payload
 
 
-def _find_single_face(face_lm, arr, persons):
+def _find_single_face(face_lm, arr, pose):
     """FSVG multi-stage face search. Returns (face|'multiple'|None, method).
 
     Stages: full -> top-50% -> top-30% -> 3x3 tiles (big images only)
@@ -590,8 +620,8 @@ def _find_single_face(face_lm, arr, persons):
         if len(faces) == 1:
             return faces[0], "tile3x3"
 
-    if persons and persons[0]["bbox"] is not None:
-        bx0, by0, bx1, by1 = persons[0]["bbox"]
+    if pose is not None and pose["bbox"] is not None:
+        bx0, by0, bx1, by1 = pose["bbox"]
         mx = (bx1 - bx0) * 0.05
         my = (by1 - by0) * 0.05
         x0, y0 = max(0, int(bx0 - mx)), max(0, int(by0 - my))
