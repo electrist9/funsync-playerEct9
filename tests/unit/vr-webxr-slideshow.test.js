@@ -1,10 +1,16 @@
 /**
- * Unit tests for the VR client's pure slideshow state machine
- * (backend/vr-remote/js/slideshow.js → SlideshowModel). Timing/color helpers
- * resolve through the vitest '/shared-js/…' aliases to the real shared files.
+ * Unit tests for the VR client's slideshow state machine and canvas
+ * compositor (backend/vr-remote/js/slideshow.js → SlideshowModel /
+ * SlideshowRenderer). Timing/color helpers resolve through the vitest
+ * '/shared-js/…' aliases to the real shared files. The renderer runs against
+ * a hand-rolled 2D-context stub — jsdom has no canvas backend.
  */
-import { describe, it, expect } from 'vitest';
-import { SlideshowModel, MAX_TRANSITION_S } from '../../backend/vr-remote/js/slideshow.js';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import {
+  SlideshowModel,
+  SlideshowRenderer,
+  MAX_TRANSITION_S,
+} from '../../backend/vr-remote/js/slideshow.js';
 
 const ACTIONS = [
   { at: 0, pos: 0 },
@@ -168,5 +174,166 @@ describe('SlideshowModel wipe geometry', () => {
     const side = Math.sqrt(8);
     expect(f.wipe.w).toBe(Math.floor((m.canvasW - 32) / side));
     expect(f.wipe.x + f.wipe.w).toBe(m.canvasW - 16);
+  });
+});
+
+// --- SlideshowRenderer -------------------------------------------------------
+
+const realGetContext = HTMLCanvasElement.prototype.getContext;
+
+/** Recording 2D-context stub; drawImage logs the element + current alpha. */
+function makeCtxStub() {
+  return {
+    globalAlpha: 1,
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 0,
+    drawn: [],
+    setTransform: vi.fn(),
+    clearRect: vi.fn(),
+    fillRect: vi.fn(),
+    fill: vi.fn(),
+    save: vi.fn(),
+    restore: vi.fn(),
+    clip: vi.fn(),
+    beginPath: vi.fn(),
+    rect: vi.fn(),
+    strokeRect: vi.fn(),
+    translate: vi.fn(),
+    scale: vi.fn(),
+    rotate: vi.fn(),
+    drawImage: vi.fn(function stubDraw(...args) {
+      this.drawn.push({ el: args[0], alpha: this.globalAlpha });
+    }),
+    // Any probe canvas reads back pure red → dominant '#ff0000'.
+    getImageData: vi.fn(() => {
+      const data = new Uint8ClampedArray(48 * 48 * 4);
+      for (let o = 0; o < data.length; o += 4) {
+        data[o] = 255;
+        data[o + 3] = 255;
+      }
+      return { data };
+    }),
+  };
+}
+
+function makeRenderer() {
+  const ctx = makeCtxStub();
+  HTMLCanvasElement.prototype.getContext = vi.fn(() => ctx);
+  const renderer = new SlideshowRenderer({ width: 800, height: 600 });
+  return { renderer, ctx };
+}
+
+function loaded(renderer, urls, index) {
+  const entry = renderer.loadImage(urls, index);
+  Object.defineProperty(entry.el, 'naturalWidth', { value: 200 });
+  Object.defineProperty(entry.el, 'naturalHeight', { value: 100 });
+  entry.ready = true;
+  return entry;
+}
+
+afterEach(() => {
+  HTMLCanvasElement.prototype.getContext = realGetContext;
+});
+
+describe('SlideshowRenderer.render', () => {
+  const urls = ['a.png', 'b.png', 'c.png'];
+
+  it('settled frame draws the switch target, not the previous photo', () => {
+    const { renderer, ctx } = makeRenderer();
+    const from = loaded(renderer, urls, 0);
+    const to = loaded(renderer, urls, 1);
+    renderer.render(
+      { fromIndex: 0, toIndex: 1, progress: 1, transition: null, photoIndex: 1, wipe: null },
+      makeModel(),
+      null,
+    );
+    expect(ctx.drawn).toHaveLength(1);
+    expect(ctx.drawn[0].el).toBe(to.el);
+    expect(ctx.drawn[0].el).not.toBe(from.el);
+  });
+
+  it('mid-window crossfade draws from then to at the progress alpha', () => {
+    const { renderer, ctx } = makeRenderer();
+    const from = loaded(renderer, urls, 0);
+    const to = loaded(renderer, urls, 1);
+    renderer.render(
+      { fromIndex: 0, toIndex: 1, progress: 0.3, transition: 'crossfade', photoIndex: 1, wipe: null },
+      makeModel(),
+      null,
+    );
+    expect(ctx.drawn.map((d) => d.el)).toEqual([from.el, to.el]);
+    expect(ctx.drawn[0].alpha).toBe(1);
+    expect(ctx.drawn[1].alpha).toBeCloseTo(0.3, 5);
+  });
+
+  it('settled with the target not ready keeps the previous photo', () => {
+    const { renderer, ctx } = makeRenderer();
+    const from = loaded(renderer, urls, 0);
+    renderer.loadImage(urls, 1); // not ready
+    renderer.render(
+      { fromIndex: 0, toIndex: 1, progress: 1, transition: null, photoIndex: 1, wipe: null },
+      makeModel(),
+      null,
+    );
+    expect(ctx.drawn).toHaveLength(1);
+    expect(ctx.drawn[0].el).toBe(from.el);
+  });
+
+  it('mid-transition with the target not ready shows from without blending', () => {
+    const { renderer, ctx } = makeRenderer();
+    const from = loaded(renderer, urls, 0);
+    renderer.loadImage(urls, 1); // not ready
+    renderer.render(
+      { fromIndex: 0, toIndex: 1, progress: 0.3, transition: 'crossfade', photoIndex: 1, wipe: null },
+      makeModel(),
+      null,
+    );
+    expect(ctx.drawn).toHaveLength(1);
+    expect(ctx.drawn[0].el).toBe(from.el);
+  });
+
+  it('solidBackground option overrides a dominant-colour model', () => {
+    const { renderer, ctx } = makeRenderer();
+    loaded(renderer, urls, 1);
+    renderer.render(
+      { fromIndex: -1, toIndex: 1, progress: 1, transition: null, photoIndex: 1, wipe: null },
+      makeModel({ background: 'dominant' }),
+      null,
+      { solidBackground: true },
+    );
+    expect(ctx.fillStyle).toBe('#101018');
+  });
+
+  it('dominant background paints the current photo dominant colour', () => {
+    const { renderer, ctx } = makeRenderer();
+    loaded(renderer, urls, 1);
+    renderer.render(
+      { fromIndex: -1, toIndex: 1, progress: 1, transition: null, photoIndex: 1, wipe: null },
+      makeModel({ background: 'dominant' }),
+      null,
+    );
+    expect(ctx.fillStyle).toBe('#ff0000');
+  });
+
+  it('draws the video wipe window over the photo when provided', () => {
+    const { renderer, ctx } = makeRenderer();
+    loaded(renderer, urls, 0);
+    const video = { readyState: 2 };
+    renderer.render(
+      {
+        fromIndex: -1,
+        toIndex: 0,
+        progress: 1,
+        transition: null,
+        photoIndex: 0,
+        wipe: { x: 10, y: 20, w: 160, h: 90 },
+      },
+      makeModel(),
+      video,
+    );
+    const els = ctx.drawn.map((d) => d.el);
+    expect(els).toHaveLength(2);
+    expect(els[1]).toBe(video);
   });
 });

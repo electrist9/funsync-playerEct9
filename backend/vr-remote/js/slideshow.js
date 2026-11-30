@@ -193,8 +193,11 @@ export class SlideshowRenderer {
    * @param {object} state  SlideshowModel.frame() result
    * @param {SlideshowModel} model (for background setting)
    * @param {HTMLVideoElement|null} video current video element (wipe window)
+   * @param {{solidBackground?: boolean}} [opts] force the solid letterbox
+   *   background even when the model asks for the dominant color (life-size
+   *   mode, where the fold strip must sample a predictable canvas bg).
    */
-  render(state, model, video) {
+  render(state, model, video, opts = {}) {
     const ctx = this.ctx;
     ctx.globalAlpha = 1;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -202,7 +205,7 @@ export class SlideshowRenderer {
     // Background: dominant color of the current photo, else solid.
     const cur = this.images.get(state.photoIndex);
     let bg = '#101018';
-    if (model && model.background === 'dominant') {
+    if (!opts.solidBackground && model && model.background === 'dominant') {
       bg = (cur && this.dominantOf(cur)) || bg;
     }
     ctx.fillStyle = bg;
@@ -211,10 +214,18 @@ export class SlideshowRenderer {
     const from = state.fromIndex >= 0 ? this.images.get(state.fromIndex) : null;
     const to = state.toIndex >= 0 ? this.images.get(state.toIndex) : null;
 
-    if (!state.transition || !from || !to || !from.ready || !to.ready) {
-      if (from) this._drawImageContain(from);
-    } else {
+    if (state.transition && from && to && from.ready && to.ready) {
       this._drawTransition(ctx, state.transition, from, to, state.progress);
+    } else {
+      // Outside a transition window (or with transitions force-disabled)
+      // the settled photo is the switch's target — `photoIndex === toIndex`,
+      // matching the desktop renderer's segment semantics. Keep showing the
+      // previous photo only while the target is still warming up.
+      const settled = !state.transition || state.progress >= 1;
+      let shown;
+      if (settled) shown = to && to.ready ? to : from;
+      else shown = from && from.ready ? from : to;
+      if (shown) this._drawImageContain(shown);
     }
 
     ctx.globalAlpha = 1;

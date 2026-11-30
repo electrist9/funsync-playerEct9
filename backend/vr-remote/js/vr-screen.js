@@ -59,8 +59,14 @@ export class VRScreen {
     // Life-size override (VR slideshow): when set, the quad shows the
     // slideshow canvas at a true-physical size (w × h metres) centred at
     // (0, centerY, -_dist) — bypassing both the aspect-fit scaling and the
-    // bottom-edge pin. Null restores the normal layout.
+    // bottom-edge pin. Null restores the normal layout. `fold` (floor-fold,
+    // ported from fullscalevrphotogallery web/src/xrGallery.ts, MIT) bends
+    // the canvas strip below the detected feet forward onto the floor as a
+    // separate horizontal mesh sampling the same texture.
     this._life = null;
+    this._foldStrip = null;
+    this._foldUvDefault = null;
+    this._stripUvDefault = null;
   }
 
   /** Set the shared source texture (video frame or slideshow canvas). */
@@ -68,6 +74,10 @@ export class VRScreen {
     this.texture = texture;
     this.quad.material.map = texture;
     this.quad.material.needsUpdate = true;
+    if (this._foldStrip) {
+      this._foldStrip.material.map = texture;
+      this._foldStrip.material.needsUpdate = true;
+    }
     if (this.sphere) {
       this.sphere.material.uniforms.tDiffuse.value = texture;
     }
@@ -116,11 +126,14 @@ export class VRScreen {
    * (w × h metres) centred at world Y = centerY, at the current viewing
    * distance. The aspect-fit scaling and bottom-pin are suspended until
    * clearLifeSizePlane(). Called per frame by the slideshow tick while
-   * the life-size feature is active.
+   * the life-size feature is active. Optional `fold` =
+   * { h, w, vSole, vBot, uL, uR }: the strip below the detected soles
+   * (metres h × w, canvas-UV window) laid onto the floor, while the quad
+   * itself only shows the canvas rows above the soles.
    */
-  setLifeSizePlane(w, h, centerY) {
+  setLifeSizePlane(w, h, centerY, fold) {
     if (!(w > 0) || !(h > 0) || !Number.isFinite(centerY)) return;
-    this._life = { w, h, centerY };
+    this._life = { w, h, centerY, fold: fold && fold.h > 0 && fold.w > 0 ? fold : null };
     this._applyQuad();
   }
 
@@ -144,13 +157,95 @@ export class VRScreen {
 
   _applyQuad() {
     if (this._life) {
-      this.quad.scale.set(this._life.w / 3.2, this._life.h / 1.8, 1);
-      this.quad.position.set(0, this._life.centerY, -this._dist);
+      const life = this._life;
+      this.quad.scale.set(life.w / 3.2, life.h / 1.8, 1);
+      this.quad.position.set(0, life.centerY, -this._dist);
+      this._applyFold(life.fold);
       return;
     }
+    this._applyFold(null);
     const halfH = 0.9 * this._ay * this._scale; // visual half-height (m)
     this.quad.scale.set(this._ax * this._scale, this._ay * this._scale, 1);
     this.quad.position.set(0, SCREEN_BOTTOM_Y + halfH, -this._dist);
+  }
+
+  /**
+   * Floor-fold (床折り曲げ), ported from fullscalevrphotogallery
+   * web/src/xrGallery.ts (MIT): for floor-anchored life-size photos the
+   * canvas strip below the soles is UV-cut from the quad and painted onto
+   * a horizontal strip lying on the floor, extending from the quad's
+   * bottom edge (world Y≈0, z=-_dist) toward the viewer — the person's
+   * feet touch the floor while the photo's below-feet margin keeps its
+   * true size. `fold` is null whenever the fold must be off.
+   */
+  _applyFold(fold) {
+    if (!fold || !this.quad.visible) {
+      if (this._foldStrip) this._foldStrip.visible = false;
+      this._resetQuadUv();
+      return;
+    }
+    // Main quad: show only the canvas rows above the soles. THREE uv.y
+    // runs 0 (plane bottom = canvas bottom row) → 1 (canvas top); remap
+    // [0,1] onto [vSole, 1] so the plane's bottom edge samples the sole
+    // line exactly.
+    const uvAttr = this.quad.geometry.attributes.uv;
+    const vSole = fold.vSole;
+    for (let i = 0; i < uvAttr.count; i += 1) {
+      uvAttr.setY(i, vSole + (1 - vSole) * this._foldUvAt(i));
+    }
+    uvAttr.needsUpdate = true;
+    // Floor strip: same texture, folded forward from the quad's base.
+    // With rotation.x = -90° the plane's local +y points away from the
+    // viewer (z = -_dist, the fold line at the sole) and local −y toward
+    // the viewer (the photo's bottom edge): v runs vSole at +y down to
+    // vBot at −y. 2 mm above the floor avoids z-fighting (FSVG parity).
+    this._applyStrip();
+    const strip = this._foldStrip;
+    strip.scale.set(fold.w, fold.h, 1);
+    strip.position.set(0, 0.002, -this._dist + fold.h / 2);
+    const s = strip.geometry.attributes.uv;
+    const sd = this._stripUvDefault;
+    for (let i = 0; i < s.count; i += 1) {
+      const u = fold.uL + (fold.uR - fold.uL) * sd[i * 2];
+      s.setXY(i, u, fold.vBot + (fold.vSole - fold.vBot) * sd[i * 2 + 1]);
+    }
+    s.needsUpdate = true;
+    strip.visible = true;
+  }
+
+  /** Original uv.y of quad vertex i (captured before any fold remap). */
+  _foldUvAt(i) {
+    if (!this._foldUvDefault) {
+      const uv = this.quad.geometry.attributes.uv;
+      this._foldUvDefault = new Float32Array(uv.count);
+      for (let j = 0; j < uv.count; j += 1) this._foldUvDefault[j] = uv.getY(j);
+    }
+    return this._foldUvDefault[i];
+  }
+
+  _resetQuadUv() {
+    if (!this._foldUvDefault) return;
+    const uv = this.quad.geometry.attributes.uv;
+    for (let i = 0; i < uv.count; i += 1) uv.setY(i, this._foldUvDefault[i]);
+    uv.needsUpdate = true;
+  }
+
+  _applyStrip() {
+    if (this._foldStrip) return;
+    const material = new THREE.MeshBasicMaterial({
+      map: this.texture,
+      toneMapped: false,
+      // The folded floor leans slightly away from a standing viewer, so
+      // render both faces and never lose the strip to backface culling.
+      side: THREE.DoubleSide,
+    });
+    this._foldStrip = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
+    this._foldStrip.rotation.x = -Math.PI / 2;
+    this._foldStrip.visible = false;
+    // Keep pristine interleaved (u, v) per vertex — fold remaps must not
+    // stack when the fold changes between photos.
+    this._stripUvDefault = Float32Array.from(this._foldStrip.geometry.attributes.uv.array);
+    this.parent.add(this._foldStrip);
   }
 
   /**
@@ -166,6 +261,7 @@ export class VRScreen {
     if (flat) {
       this._destroySphere();
       this.quad.visible = true;
+      this._applyQuad(); // re-show the floor strip with the quad
       return;
     }
 
@@ -189,6 +285,7 @@ export class VRScreen {
       u.uHalfFov.value = THREE.MathUtils.degToRad((this.mode.fovDeg || 200) / 2);
     }
     this.quad.visible = false;
+    if (this._foldStrip) this._foldStrip.visible = false;
     this.sphere.visible = true;
   }
 
@@ -279,6 +376,13 @@ export class VRScreen {
 
   dispose() {
     this._destroySphere();
+    if (this._foldStrip) {
+      this._foldStrip.parent?.remove(this._foldStrip);
+      this._foldStrip.geometry.dispose();
+      this._foldStrip.material.dispose();
+      this._foldStrip = null;
+      this._stripUvDefault = null;
+    }
     this.quad.geometry.dispose();
     this.quad.material.dispose();
   }

@@ -2141,6 +2141,14 @@ class VrApp {
    * the photo portion at true physical size. The anchor then places the
    * detected feet on the world floor (floor) or the eyes at the user's
    * eye height (eye).
+   *
+   * Floor-anchored photos get the FSVG floor-fold (床折り曲げ, ported from
+   * fullscalevrphotogallery web/src/xrGallery.ts, MIT): the canvas strip
+   * below the detected soles is cut from the quad and bent forward onto
+   * the floor as a separate horizontal strip, keeping the person's true
+   * size while the photo's below-feet margin lies on the ground. Returns
+   * `fold = { h, w, vSole, vBot, uL, uR }` (metres + canvas-UV window) or
+   * null; when folded, `h` is the above-soles quad height only.
    */
   _lifeGeometry(ss, idx) {
     const f = idx >= 0 ? ss.faces.get(idx) : null;
@@ -2158,19 +2166,42 @@ class VrApp {
       w *= k;
       h *= k;
     }
+    const offx = (SS_CANVAS_W - f.w * s) / 2;
     const offy = (SS_CANVAS_H - f.h * s) / 2;
     const floor = f.anchor === 'floor' && Number.isFinite(f.sole_y);
     let centerY;
+    let fold = null;
     if (floor) {
       const ySole = offy + f.sole_y * s; // canvas row of the feet
-      centerY = (ySole / SS_CANVAS_H) * h - h / 2; // feet land on world Y=0
+      const yBot = offy + f.h * s; // canvas row of the photo's bottom edge
+      // Metres of photo margin below the soles — the fold strip. FSVG
+      // skips the fold under 2 cm; with a fold the quad stops at the
+      // soles (bottom edge lands on Y = 0) and the strip continues on
+      // the floor instead.
+      const stripH = ((yBot - ySole) / SS_CANVAS_H) * h;
+      if (stripH >= 0.02) {
+        h = (ySole / SS_CANVAS_H) * h;
+        centerY = h / 2;
+        fold = {
+          h: stripH,
+          w: ((f.w * s) / SS_CANVAS_W) * w,
+          // Canvas-texture UV window of the strip: v = 1 is the canvas
+          // top row, so the photo's rows map through 1 − y / SS_CANVAS_H.
+          vSole: 1 - ySole / SS_CANVAS_H,
+          vBot: 1 - yBot / SS_CANVAS_H,
+          uL: offx / SS_CANVAS_W,
+          uR: (offx + f.w * s) / SS_CANVAS_W,
+        };
+      } else {
+        centerY = (ySole / SS_CANVAS_H) * h - h / 2; // feet land on world Y=0
+      }
     } else if (Number.isFinite(f.eye_y)) {
       const yEye = offy + f.eye_y * s;
       centerY = this._userEyeY() - h / 2 + (yEye / SS_CANVAS_H) * h;
     } else {
       return null;
     }
-    return { w, h, centerY, height_mm: f.height_mm, anchor: floor ? 'floor' : 'eye' };
+    return { w, h, centerY, height_mm: f.height_mm, anchor: floor ? 'floor' : 'eye', fold };
   }
 
   /**
@@ -2207,9 +2238,13 @@ class VrApp {
         w: from.w + (to.w - from.w) * p,
         h: from.h + (to.h - from.h) * p,
         centerY: from.centerY + (to.centerY - from.centerY) * p,
+        // The floor-fold is a per-photo boolean: flip to the incoming
+        // photo's fold halfway across the (rare, life-size normally
+        // transitions are off) blend.
+        fold: p >= 0.5 ? (to.fold || null) : (from.fold || null),
       };
     } else {
-      target = { w: from.w, h: from.h, centerY: from.centerY };
+      target = { w: from.w, h: from.h, centerY: from.centerY, fold: from.fold || null };
     }
     const cur = this._lifeShown;
     if (cur) {
@@ -2218,10 +2253,11 @@ class VrApp {
         w: cur.w + (target.w - cur.w) * k,
         h: cur.h + (target.h - cur.h) * k,
         centerY: cur.centerY + (target.centerY - cur.centerY) * k,
+        fold: target.fold,
       };
     }
     this._lifeShown = target;
-    screen.setLifeSizePlane(target.w, target.h, target.centerY);
+    screen.setLifeSizePlane(target.w, target.h, target.centerY, target.fold);
     this._updateLifeReadout(ss, state.photoIndex);
   }
 
@@ -2393,8 +2429,18 @@ class VrApp {
   _slideshowTick() {
     const { model, renderer, texture } = this.slideshow;
     const video = this.player.video;
-    const state = model.frame(this.player.currentTime, video.videoWidth, video.videoHeight);
-    renderer.render(state, model, video);
+    let state = model.frame(this.player.currentTime, video.videoWidth, video.videoHeight);
+    if (this._lifeSizeOn) {
+      // Life-size mode: photos hard-cut at their switch times (a blend
+      // would show a photo whose size no longer matches the plane, and
+      // two differently placed photos cannot crossfade) and the letterbox
+      // stays solid — the floor-fold strip samples the canvas below the
+      // feet, so a dominant-colour wash would smear onto the floor.
+      state = { ...state, transition: null };
+      renderer.render(state, model, video, { solidBackground: true });
+    } else {
+      renderer.render(state, model, video);
+    }
     texture.needsUpdate = true;
     // Keep the next switch's photo warm.
     if (state.toIndex >= 0) renderer.loadImage(model.images, state.toIndex);
