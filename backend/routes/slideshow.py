@@ -236,6 +236,36 @@ async def slideshow_images():
     }
 
 
+@router.get("/face/{token}/{index}")
+def slideshow_face(token: str, index: int):
+    """Face/pose metadata for one slideshow image (life-size VR display).
+    Plain `def` on purpose: MediaPipe detection blocks for ~1 s, so FastAPI
+    must run it in its thread pool, not the event loop.
+
+    Same token/index/extension guards as /api/media/slideshow/image. Never
+    5xx on detection outcomes: no-face, multiple-people and unavailable
+    detectors all return 200 with found=false so the VR client just falls
+    back to fit-mode display."""
+    folder = _configured_folder()
+    if not folder:
+        raise HTTPException(status_code=404)
+    if token != folder_token(folder):
+        raise HTTPException(status_code=404)
+    if index < 0:
+        raise HTTPException(status_code=404)
+    images = list_slideshow_images(folder)
+    if index >= len(images):
+        raise HTTPException(status_code=404)
+    path = images[index]
+    dot = path.rfind(".")
+    if dot <= 0 or path[dot:].lower() not in IMAGE_EXTS:
+        raise HTTPException(status_code=404)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404)
+    from services.photo_faces import detect_photo  # lazy: keeps server start lean
+    return detect_photo(path)
+
+
 # --- folder browsing + selection (VR picker) --------------------------------
 
 # The desktop settings own player.slideshowFolder (config.json), but the VR
