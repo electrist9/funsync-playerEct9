@@ -1766,8 +1766,8 @@ class VrApp {
     }
     if (this.slideshow) {
       ctx.fillStyle = '#7ea2ff';
-      const chip = this._lifeSizeOn && this._lifeSig
-        ? `📷 スライドショー · 🧍${this._lifeSig}`
+      const chip = this._lifeSig
+        ? `📷 スライドショー · ${this._lifeSizeOn ? '🧍' : ''}${this._lifeSig}`
         : '📷 スライドショー';
       ctx.fillText(chip, metaX, 84);
     }
@@ -2036,7 +2036,7 @@ class VrApp {
       // result — including "no usable single person" — in faces.db). A new
       // token means a new folder: the old per-photo results die with it.
       const ss = this.slideshow;
-      if (this._lifeSizeOn && ss.faceToken) {
+      if (ss.faceToken) {
         this._faceWant(ss, first.photoIndex);
         this._faceWant(ss, first.toIndex >= 0 ? first.toIndex : first.photoIndex);
         for (let i = 0; i < model.images.length; i++) ss.faceQueue.push(i);
@@ -2094,7 +2094,7 @@ class VrApp {
       .then((j) => {
         if (this.slideshow !== ss || ss.epoch !== ep) return; // rebuilt/abandoned
         ss.facePending.delete(idx);
-        ss.faces.set(idx, j && j.found ? j : null);
+        ss.faces.set(idx, j || null); // keep negative payloads (none/multiple) for the panel status
         this._facePump(ss);
       })
       .catch(() => {
@@ -2194,7 +2194,7 @@ class VrApp {
         screen.clearLifeSizePlane();
         this._lifeShown = null;
       }
-      this._updateLifeReadout(aG);
+      this._updateLifeReadout(ss, state.photoIndex);
       return;
     }
     const fit = screen.fitLayout();
@@ -2222,21 +2222,34 @@ class VrApp {
     }
     this._lifeShown = target;
     screen.setLifeSizePlane(target.w, target.h, target.centerY);
-    this._updateLifeReadout(aG);
+    this._updateLifeReadout(ss, state.photoIndex);
   }
 
   /**
-   * Panel readout for the current photo's life-size state. Only redraws
+   * Per-photo detection verdict shown on the player panel while playing:
+   * 全身 (feet in frame — floor anchor) / 半身 (person but feet out of
+   * frame) / 顔なし / 複数人 / 判定中… (not fetched yet) / 検知不可 (the
+   * server lacks the detector) / — (fetch failed).
+   */
+  _faceStatusText(ss, idx) {
+    if (!ss || !ss.faceToken || !(idx >= 0)) return '';
+    const j = ss.faces.get(idx);
+    if (j && j.found) {
+      const full = j.anchor === 'floor' && Number.isFinite(j.sole_y);
+      const cm = Number.isFinite(j.height_mm) && j.height_mm > 0 ? ` 約${Math.round(j.height_mm / 10)}cm` : '';
+      return full ? `全身${cm}` : '半身';
+    }
+    if (j) return j.method === 'multiple' ? '複数人' : j.available === false ? '検知不可' : '顔なし';
+    if (j === null) return '—'; // entry exists but the request failed
+    return '判定中…';
+  }
+
+  /**
+   * Panel readout for the current photo's detection status. Only redraws
    * when the string changes — same _cueSig trick as the subtitles.
    */
-  _updateLifeReadout(g) {
-    let sig;
-    if (!this.slideshow || !this._lifeSizeOn) sig = '';
-    else if (!g) sig = '対象外';
-    else {
-      const cm = Number.isFinite(g.height_mm) && g.height_mm > 0 ? ` 約${Math.round(g.height_mm / 10)}cm` : '';
-      sig = `${cm} · ${g.anchor === 'floor' ? '床接地' : '目線'}`;
-    }
+  _updateLifeReadout(ss, idx) {
+    const sig = this._faceStatusText(ss, idx);
     if (sig !== this._lifeSig) {
       this._lifeSig = sig;
       this._redrawActivePanel();
@@ -2356,7 +2369,7 @@ class VrApp {
       ss.faces = remapped;
       ss.facePending = new Set();
       ss.faceQueue = [];
-      if (this._lifeSizeOn && ss.faceToken) {
+      if (ss.faceToken) {
         for (let mi = 0; mi < model.images.length; mi++) {
           if (!remapped.has(mi)) ss.faceQueue.push(mi);
         }
@@ -2399,7 +2412,12 @@ class VrApp {
         this.vrScreen.clearLifeSizePlane();
         this._lifeShown = null;
       }
-      if (this._lifeSig) this._updateLifeReadout(null);
+      // The panel status line still wants the current photo's verdict, and
+      // the prefetch keeps feeding it even with the life-size overlay off.
+      const ss = this.slideshow;
+      this._faceWant(ss, state.photoIndex);
+      if (state.toIndex >= 0) this._faceWant(ss, state.toIndex);
+      this._updateLifeReadout(ss, state.photoIndex);
     }
   }
 
