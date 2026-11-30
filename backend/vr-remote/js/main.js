@@ -1815,9 +1815,9 @@ class VrApp {
     // Button row: 7 base columns, +1 for the 🎢 variant picker when the
     // video has more than one funscript, and — only while a slideshow runs
     // — the 🧍 life-size toggle plus its eye-height controls (1 column in
-    // auto mode; in manual the −/＋ steppers are narrow fixed-width chips
-    // beside one normal column for the value, so manual mode no longer
-    // costs two extra full columns). drawButton shrinks labels.
+    // auto mode; in manual, one normal column for the value beside one
+    // slim column holding − above ＋, so manual costs only a slim column).
+    // drawButton shrinks labels.
     const hasVariant = this._variants.length > 1;
     const bh = 96;
     const gap = 10;
@@ -1880,13 +1880,13 @@ class VrApp {
         if (this._eyeMode === 'auto') {
           buttons.push(mk('eye', '👁 自動', () => setEyeMode('manual')));
         } else {
+          buttons.push(mk('eye', `👁 ${this._eyeHeightM.toFixed(2)}m`, () => setEyeMode('auto')));
           const step = (id, label, onClick, disabled) => {
             const r = mk(id, label, onClick, disabled);
-            r.narrow = true; // stepper chips: fixed slim width, see layout below
+            r.stacked = true; // − above ＋, sharing one slim column (see layout)
             return r;
           };
           buttons.push(step('eyeDown', '−', () => nudgeEye(-1), this._eyeHeightM <= EYE_HEIGHT_MIN));
-          buttons.push(mk('eye', `👁 ${this._eyeHeightM.toFixed(2)}m`, () => setEyeMode('auto')));
           buttons.push(step('eyeUp', '＋', () => nudgeEye(1), this._eyeHeightM >= EYE_HEIGHT_MAX));
         }
       }
@@ -1894,16 +1894,32 @@ class VrApp {
     // Projection override stays at the right edge, matching the header label.
     buttons.push(mk('projection', overrideButtonLabel(this.vrOverride),
       () => this._cycleProjectionOverride()));
-    const cols = buttons.length;
+    // Columns left→right; a stacked pair counts as ONE slim column whose
+    // two chips split the row height, the rest split whatever is left.
     const narrowW = 56;
-    const nNarrow = buttons.filter((r) => r.narrow).length;
-    const bw = Math.floor((W - 2 * SEEK_SIDE - gap * (cols - 1) - nNarrow * narrowW) / (cols - nNarrow));
-    const total = bw * (cols - nNarrow) + narrowW * nNarrow + gap * (cols - 1);
+    const halfH = Math.floor((bh - gap) / 2);
+    const cols = [];
+    for (let i = 0; i < buttons.length; i += 1) {
+      if (buttons[i].stacked && i > 0 && buttons[i - 1].stacked) continue; // same column
+      cols.push(i);
+    }
+    const nStack = cols.filter((i) => buttons[i].stacked).length;
+    const bw = Math.floor((W - 2 * SEEK_SIDE - gap * (cols.length - 1) - nStack * narrowW) / (cols.length - nStack));
+    const total = bw * (cols.length - nStack) + narrowW * nStack + gap * (cols.length - 1);
     let bx = (W - total) / 2;
-    for (const r of buttons) {
-      r.x = bx;
-      r.w = r.narrow ? narrowW : bw;
-      bx += r.w + gap;
+    for (const i of cols) {
+      const head = buttons[i];
+      if (head.stacked) {
+        const second = buttons[i + 1];
+        head.x = second.x = bx;
+        head.w = second.w = narrowW;
+        head.y = y0; head.h = halfH;
+        second.y = y0 + halfH + gap; second.h = halfH;
+        bx += narrowW + gap;
+      } else {
+        head.x = bx; head.w = bw;
+        bx += bw + gap;
+      }
     }
 
     for (const r of buttons) drawButton(ctx, r, this.playerPanel, { fontSize: 30 });
