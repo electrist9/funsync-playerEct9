@@ -464,12 +464,10 @@ class VrApp {
     this.playerGroup.add(this.screenMesh);
 
     this.playerPanel = new UIPanel({ worldWidth: 2.2, pixelWidth: 1200, pixelHeight: 300 });
-    // The screen quad is always 1.8 m tall (the aspect fit only narrows it),
-    // centered at y 1.65 → its bottom edge is y 0.75. The panel is 0.55 m
-    // tall, so centering it at 0.45 tops out at 0.725 — a clear gap below
-    // the picture instead of overlapping it.
-    this.playerPanel.mesh.position.set(0, 0.45, -2.6); // default screen plane (dist 2.6; see _updateScreenControls)
-    this.playerPanel.mesh.rotation.x = 0; // upright, parallel to the screen — no tilt
+    // The control panel always lies flat on the floor (see
+    // _applyPlayerPanelPlacement): it never overlaps the picture plane,
+    // which a life-size photo fills all the way down to the floor.
+    this._applyPlayerPanelPlacement();
     // Opacity-0 ghost panels must not write depth, or the transparent quad
     // would punch a see-through hole in the screen/sphere behind it.
     this.playerPanel.mesh.material.depthWrite = false;
@@ -1257,40 +1255,33 @@ class VrApp {
   _applyScreenPlacement() {
     const dist = this._screenDist;
     this.vrScreen.setPlacement(dist, this._screenScale);
-    // Panel sits in the screen's own plane (no overlap: panel top edge
-    // y 0.725 stays below the screen's pinned bottom edge y 0.75); the
-    // subtitle hides just behind it so the panel still occludes captions.
+    // The control panel rides the floor (its distance follows the screen
+    // plane, see _applyPlayerPanelPlacement); the subtitle stays just
+    // behind the screen plane at its own chest height.
     this._applyPlayerPanelPlacement();
     this.subtitlePanel.mesh.position.z = -dist - 0.1;
   }
 
   /**
-   * Control-panel placement. Normally upright in the screen's plane, its
-   * top edge just below the pinned video bottom. While a life-size photo
-   * occupies that plane from the floor up — and its floor-fold strip lies
-   * on the floor toward the viewer — an upright panel would cut straight
-   * through the picture, so lay the panel flat on the floor just short of
-   * the strip's near end instead.
+   * Control-panel placement: always flat on the floor, canvas top edge
+   * tipped toward the screen (same orientation convention as the life-size
+   * floor-fold strip, so it reads correctly looking down). Normally the
+   * panel sits just short of the screen's own plane; while a life-size
+   * fold strip lies on the floor from that plane toward the viewer, it
+   * moves just past the strip's near end instead. Both follow the
+   * thumbstick screen distance, clamped so the panel never ends up under
+   * the viewer's feet. The transparent, depthWrite-false panel paints
+   * over the fold strip's floor plane at y 0.002.
    */
   _applyPlayerPanelPlacement() {
     const panel = this.playerPanel;
     if (!panel) return;
-    const mesh = panel.mesh;
-    const dist = this._screenDist;
     const life = this.vrScreen ? this.vrScreen._life : null;
-    if (this._lifeSizeOn && life) {
-      const foldH = life.fold && life.fold.h > 0 ? life.fold.h : 0;
-      const depth = panel.geometry.parameters.height; // lies along world Z when flat
-      // Canvas top edge tips toward the screen; the panel (transparent,
-      // depthWrite false) paints over the fold strip's floor plane at
-      // y 0.002. Clamped so a long fold never pushes it under the viewer.
-      const z = Math.min(-dist + foldH + 0.06 + depth / 2, -(0.9 + depth / 2));
-      mesh.rotation.x = -Math.PI / 2;
-      mesh.position.set(0, 0.004, z);
-    } else {
-      mesh.rotation.x = 0;
-      mesh.position.set(0, 0.45, -dist);
-    }
+    const foldH = life && life.fold && life.fold.h > 0 ? life.fold.h : 0;
+    const depth = panel.geometry.parameters.height; // lies along world Z when flat
+    const z = Math.min(-this._screenDist + foldH + 0.06 + depth / 2, -(0.9 + depth / 2));
+    panel.mesh.rotation.x = -Math.PI / 2;
+    panel.mesh.position.set(0, 0.004, z);
   }
 
   /**
