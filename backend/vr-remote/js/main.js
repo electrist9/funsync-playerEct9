@@ -1814,10 +1814,9 @@ class VrApp {
     const playing = !this.player.paused;
     // Button row: 7 base columns, +1 for the 🎢 variant picker when the
     // video has more than one funscript, and — only while a slideshow runs
-    // — the 🧍 life-size toggle plus its eye-height controls (1 column in
-    // auto mode; in manual, one normal column for the value beside one
-    // slim column holding − above ＋, so manual costs only a slim column).
-    // drawButton shrinks labels.
+    // — the 🧍 life-size toggle plus its eye-height control (auto: one
+    // 「👁 自動」 button; manual: one column stacking ＋ / value / −).
+    // Either eye mode costs exactly one column. drawButton shrinks labels.
     const hasVariant = this._variants.length > 1;
     const bh = 96;
     const gap = 10;
@@ -1880,49 +1879,50 @@ class VrApp {
         if (this._eyeMode === 'auto') {
           buttons.push(mk('eye', '👁 自動', () => setEyeMode('manual')));
         } else {
-          buttons.push(mk('eye', `👁 ${this._eyeHeightM.toFixed(2)}m`, () => setEyeMode('auto')));
           const step = (id, label, onClick, disabled) => {
             const r = mk(id, label, onClick, disabled);
-            r.stacked = true; // − above ＋, sharing one slim column (see layout)
+            r.stacked = true; // ＋ / value / − share one column (see layout)
             return r;
           };
-          buttons.push(step('eyeDown', '−', () => nudgeEye(-1), this._eyeHeightM <= EYE_HEIGHT_MIN));
           buttons.push(step('eyeUp', '＋', () => nudgeEye(1), this._eyeHeightM >= EYE_HEIGHT_MAX));
+          buttons.push(step('eye', `👁 ${this._eyeHeightM.toFixed(2)}m`, () => setEyeMode('auto')));
+          buttons.push(step('eyeDown', '−', () => nudgeEye(-1), this._eyeHeightM <= EYE_HEIGHT_MIN));
         }
       }
     }
     // Projection override stays at the right edge, matching the header label.
     buttons.push(mk('projection', overrideButtonLabel(this.vrOverride),
       () => this._cycleProjectionOverride()));
-    // Columns left→right; a stacked pair counts as ONE slim column whose
-    // two chips split the row height, the rest split whatever is left.
-    const narrowW = 56;
-    const halfH = Math.floor((bh - gap) / 2);
+    // Columns left→right, all normal width; a stacked run is ONE column
+    // whose chips split the row height (manual eye control: ＋/value/−).
     const cols = [];
     for (let i = 0; i < buttons.length; i += 1) {
       if (buttons[i].stacked && i > 0 && buttons[i - 1].stacked) continue; // same column
       cols.push(i);
     }
-    const nStack = cols.filter((i) => buttons[i].stacked).length;
-    const bw = Math.floor((W - 2 * SEEK_SIDE - gap * (cols.length - 1) - nStack * narrowW) / (cols.length - nStack));
-    const total = bw * (cols.length - nStack) + narrowW * nStack + gap * (cols.length - 1);
+    const bw = Math.floor((W - 2 * SEEK_SIDE - gap * (cols.length - 1)) / cols.length);
+    const total = bw * cols.length + gap * (cols.length - 1);
+    const stackGap = 4;
     let bx = (W - total) / 2;
     for (const i of cols) {
       const head = buttons[i];
       if (head.stacked) {
-        const second = buttons[i + 1];
-        head.x = second.x = bx;
-        head.w = second.w = narrowW;
-        head.y = y0; head.h = halfH;
-        second.y = y0 + halfH + gap; second.h = halfH;
-        bx += narrowW + gap;
+        let run = 1;
+        while (i + run < buttons.length && buttons[i + run].stacked) run += 1;
+        const chipH = Math.floor((bh - (run - 1) * stackGap) / run);
+        for (let k = 0; k < run; k += 1) {
+          const r = buttons[i + k];
+          r.x = bx; r.w = bw;
+          r.y = y0 + k * (chipH + stackGap);
+          r.h = chipH;
+        }
       } else {
         head.x = bx; head.w = bw;
-        bx += bw + gap;
       }
+      bx += bw + gap;
     }
 
-    for (const r of buttons) drawButton(ctx, r, this.playerPanel, { fontSize: 30 });
+    for (const r of buttons) drawButton(ctx, r, this.playerPanel, { fontSize: r.stacked ? 24 : 30 });
     // Seek strip first so a stray overlap can never steal a button press
     // (hitRegion lets later regions win).
     this.playerPanel.setRegions([
