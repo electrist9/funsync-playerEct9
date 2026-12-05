@@ -1,13 +1,22 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec for FunSync backend
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 # yt-dlp loads its hundreds of site extractors LAZILY via importlib, so they're
 # invisible to PyInstaller's static analysis. collect_submodules pulls the whole
 # package (incl. yt_dlp.extractor.*) into the frozen build — without this the
 # remote-video resolve would ImportError in production. See SCOPE-remote-video-url.
 _ytdlp_submodules = collect_submodules('yt_dlp')
+
+# mediapipe (life-size slideshow face/pose detection) loads its native core
+# via ctypes: mediapipe/tasks/python/core/mediapipe_c_bindings.py resolves
+# importlib.resources.files('mediapipe.tasks.c') / 'libmediapipe.dll'.
+# That DLL is package DATA, so PyInstaller's static analysis (which only
+# traced mediapipe's pure-Python side into the PYZ, plus its cv2/matplotlib
+# deps) would leave the frozen build without it — FaceLandmarker would
+# degrade to available:false in the packaged app. Collect it explicitly.
+_mp_data = collect_data_files('mediapipe', includes=['tasks/c/*.dll'])
 
 a = Analysis(
     ['main.py'],
@@ -27,7 +36,7 @@ a = Analysis(
         ('../renderer/js/slideshow-timing.js', 'shared-js'),
         ('../renderer/js/slideshow-color.js', 'shared-js'),
         ('../renderer/locales', 'locales'),
-    ],
+    ] + _mp_data,
     hiddenimports=[
         'uvicorn.logging',
         'uvicorn.loops',
