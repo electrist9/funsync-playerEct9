@@ -41,6 +41,11 @@ const DEFAULT_MIN_STROKE_MS = 60;     // Floor on stroke duration — clamp sub-
 // (see buttplug-manager.js _serializeDevice for the rationale).
 const FEATURE_KEYS = ['linear', 'vibrate', 'scalar', 'oscillate', 'rotate'];
 
+// Intensity features: their value is an intensity, so 0 means "off /
+// stop" — unlike linear, where 0 is just the bottom of the stroke.
+// Used by _featureTransform to keep a stopped value stopped.
+const INTENSITY_FEATURES = new Set(['vibrate', 'scalar', 'oscillate', 'rotate']);
+
 export class ButtplugSync {
   /**
    * @param {object} opts
@@ -909,12 +914,22 @@ export class ButtplugSync {
    * cutoff, applyCutoff) — same order as the device-level stack. Absent
    * entries are no-ops. Applied as the last per-feature shaping step but
    * BEFORE _applyScalarSafety so the Max cap can never be bypassed by a
-   * high floor.
+   * high floor. Exception: an intensity value of exactly 0 is never
+   * rescaled — see the stop-is-sacred comment inside.
    */
   _featureTransform(dev, feature, value) {
     const r = this._featureRangeMap.get(dev.index);
     const fr = r && r[feature];
-    if (fr) value = applyRange(value, fr);
+    // Stop is sacred for intensity features: 0 means "off", and a
+    // rescale window must never resurrect it. Quirk devices with a
+    // command deadband (0 = stop, 1–50 = lowest vibration, 51–100
+    // linear) need RANGE 50–100 to linearize the script span (script
+    // 1–100 → commands 50.5–100) while script 0 keeps the device
+    // stopped. linear is positional: its window legitimately maps 0 to
+    // the restricted bottom, so it keeps the pure rescale. Feature
+    // Cutoff (hard clip) deliberately still pins 0 up to its floor —
+    // "never below the floor" is exactly what Limits is for.
+    if (fr && !(value === 0 && INTENSITY_FEATURES.has(feature))) value = applyRange(value, fr);
     const c = this._featureCutoffMap.get(dev.index);
     const fc = c && c[feature];
     if (fc) value = applyCutoff(value, fc);

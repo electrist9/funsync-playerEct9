@@ -11,6 +11,10 @@
 // of-band values are pinned to the boundary, in-band values pass
 // through untouched. Range semantics: RESCALE — the feature's 0–100 is
 // linearly remapped into the min–max window (like setDeviceRange).
+// One exception: for intensity features (vibrate/scalar/rotate/
+// oscillate) a value of exactly 0 means "stop" and is never rescaled
+// off zero; linear stays positional and rescales 0 like anything else.
+// Feature cutoff still pins 0 up to its floor — Limits are absolute.
 //
 // Both live in buttplug-sync.js: `_featureRangeMap` / `_featureCutoffMap`
 // (deviceIndex → {feature: {min,max}}; absent entry = {min:0,max:100} =
@@ -278,6 +282,39 @@ describe('feature range — rescale at send time (_sendToDevices)', () => {
     sync.setFeatureRange(0, 'scalar', 80, 95);
     tick(sync, { pos: 90, prevPos: 90 });
     expect(buttplug.sendScalar).toHaveBeenCalledWith(0, 70);
+  });
+
+  it('intensity range keeps script 0 stopped (deadband linearization recipe)', () => {
+    const { sync, buttplug } = makeSync([device({ canVibrate: true })]);
+    // Quirk device: 0 = stop, 1–50 = lowest vibration, 51–100 linear.
+    // RANGE 50–100 maps the script's span into the linear command band,
+    // but script value 0 must stay 0 so the device actually stops.
+    sync.setFeatureRange(0, 'vibrate', 50, 100);
+    sync._vibActions = [{ at: 0, pos: 0 }, { at: 100, pos: 100 }];
+    sync._vibActionIndex = 0;
+    sync._lastVibSentIntensity = -1;
+    sync._lastVibSendTime = -100000;
+    sync._sendPendingVibActions();
+    expect(buttplug.sendVibrate).toHaveBeenCalledWith(0, 0);
+  });
+
+  it('intensity range 50–100 linearly remaps nonzero values across the deadband', () => {
+    const { sync, buttplug } = makeSync([device({ canScalar: true })]);
+    sync.setRampUp(0, false);
+    sync.setMaxIntensity(0, 100);
+    // scalar position mode: intensity = pos. Script 40 → 50 + 50*0.4 =
+    // 70 — inside the device's linear 51–100 command band, where the
+    // felt strength is now proportional to the script value.
+    sync.setFeatureRange(0, 'scalar', 50, 100);
+    tick(sync, { pos: 40, prevPos: 40 });
+    expect(buttplug.sendScalar).toHaveBeenCalledWith(0, 70);
+  });
+
+  it('linear range keeps positional semantics: position 0 maps to the restricted bottom', () => {
+    const { sync, buttplug } = makeSync([device({ canLinear: true })]);
+    sync.setFeatureRange(0, 'linear', 20, 80);
+    tick(sync, { pos: 0, prevPos: 0 });
+    expect(buttplug.sendLinear).toHaveBeenLastCalledWith(0, 20, 100);
   });
 });
 
