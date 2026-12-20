@@ -1991,6 +1991,8 @@
       "testTitle": "Send a brief test movement",
       "modeHelp": "What do these modes do?",
       "invert": "Invert",
+      "edgeHoldLabel": "Z stop",
+      "edgeHoldHint": "Include this device in the Z key stop. Uncheck to let it keep following the script while Z is held.",
       "rampUp": "Ramp-up (2s)",
       "safetyCap": "Safety Cap:",
       "rangeMin": "Min",

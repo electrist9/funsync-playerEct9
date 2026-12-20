@@ -1567,6 +1567,26 @@ export class ConnectionPanel {
       invertLabel.appendChild(document.createTextNode(' ' + t('connection.buttplug.invert')));
       controlsRow.appendChild(invertLabel);
 
+      // Edge Hold (Z key) participation. Unchecking excludes this device
+      // from the Z-stop: while Z is held it keeps following the script
+      // (the sync engine keeps running; only participating devices are
+      // muted/idled). Default checked = today's stop-everything behavior.
+      const edgeLabel = document.createElement('label');
+      edgeLabel.className = 'connection-panel__device-toggle connection-panel__vib-control';
+      edgeLabel.title = t('connection.buttplug.edgeHoldHint');
+      const edgeCheck = document.createElement('input');
+      edgeCheck.type = 'checkbox';
+      edgeCheck.checked = this.buttplugSync?.getEdgeHoldParticipation?.(dev.index) !== false;
+      edgeCheck.addEventListener('change', () => {
+        if (this.buttplugSync) {
+          this.buttplugSync.setEdgeHoldParticipation(dev.index, edgeCheck.checked);
+          this._saveButtplugDeviceSettings();
+        }
+      });
+      edgeLabel.appendChild(edgeCheck);
+      edgeLabel.appendChild(document.createTextNode(' ' + t('connection.buttplug.edgeHoldLabel')));
+      controlsRow.appendChild(edgeLabel);
+
       // Info button
       if (dev.canVibrate || dev.canScalar || dev.canRotate || dev.canOscillate) {
         const infoBtn = document.createElement('button');
@@ -2054,6 +2074,11 @@ export class ConnectionPanel {
         settings.featureRanges = featureRanges;
         settings.featureCutoffs = featureCutoffs;
       }
+      // Edge Hold participation: only the opt-out is stored (default =
+      // participates, like the features map stores only disabled keys).
+      if (this.buttplugSync.getEdgeHoldParticipation(dev.index) === false) {
+        settings.edgeHold = false;
+      }
       if (Object.keys(settings).length > 0) {
         // Key by index:name — stable across sessions (Intiface preserves device indices)
         // Allows two identical devices to have separate settings
@@ -2119,6 +2144,10 @@ export class ConnectionPanel {
           for (const [key, enabled] of Object.entries(saved.features)) {
             this.buttplugSync.setFeatureEnabled(dev.index, key, !!enabled);
           }
+        }
+        // Edge Hold (Z) participation. Only the opt-out is stored.
+        if (saved.edgeHold === false) {
+          this.buttplugSync.setEdgeHoldParticipation(dev.index, false);
         }
         // Per-feature transforms. Only non-default entries are stored;
         // everything else defaults to {min:0, max:100} (no-op).

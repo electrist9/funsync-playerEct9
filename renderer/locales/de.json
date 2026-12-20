@@ -1865,6 +1865,8 @@
       "testTitle": "Eine kurze Testbewegung senden",
       "modeHelp": "Was machen diese Modi?",
       "invert": "Invertieren",
+      "edgeHoldLabel": "Z-Stopp",
+      "edgeHoldHint": "Gerät beim Stopp per Z-Taste einschließen. Ohne Flag folgt es dem Skript weiter, solange Z gehalten wird.",
       "rampUp": "Anlauf (2s)",
       "rangeMin": "Min",
       "rangeMax": "Max",

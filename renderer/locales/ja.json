@@ -1865,6 +1865,8 @@
       "testTitle": "短いテスト動作を送信",
       "modeHelp": "これらのモードは何をしますか?",
       "invert": "反転",
+      "edgeHoldLabel": "Z停止",
+      "edgeHoldHint": "チェックすると Z キー入力中にこのデバイスも停止します。外すと Z キー中もスクリプトどおり動き続けます。",
       "rampUp": "ランプアップ (2秒)",
       "rangeMin": "最小",
       "rangeMax": "最大",

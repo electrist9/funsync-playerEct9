@@ -126,3 +126,46 @@ describe('Edge Hold + Orgasm Switch — discoverability', () => {
     }
   });
 });
+
+// Per-device participation (user report 2026-12): Z must not be all-or-
+// nothing. Opt-out lives per buttplug device; behavior details are proven
+// in edge-hold-per-device.test.js. What is pinned here is the wiring seam:
+// _onEdgeHold must branch on the mute result — engine stop ONLY when every
+// device participates (the original behavior), per-device mute otherwise —
+// and must never blanket-stop buttplug in the partial path.
+describe('Edge Hold — per-device participation wiring', () => {
+  it('_onEdgeHold consults the per-device mask and has both paths', () => {
+    const body = APP.slice(APP.indexOf('_onEdgeHold(active'), APP.indexOf('_resumeHandyAfterEdge()'));
+    expect(body).toContain('beginEdgeMute()');
+    // Full participation → engine stop (kept: this is the original path).
+    expect(body).toMatch(/muted\.length === total[\s\S]{0,120}this\.buttplugSync\.stop\(\)/);
+    // Partial → marker + per-device idles + unmute on release.
+    expect(body).toContain("push('buttplug-muted')");
+    expect(body).toContain('stopDevice?.(idx)');
+    expect(body).toContain("includes('buttplug-muted')");
+    expect(body).toContain('clearEdgeMute()');
+  });
+
+  it('the partial path must NOT blanket-stop buttplug', () => {
+    const body = APP.slice(APP.indexOf('_onEdgeHold(active'), APP.indexOf('_resumeHandyAfterEdge()'));
+    expect(body).toContain('_stopAllDevicesIdle({ skipButtplug: true })');
+    expect(APP).toMatch(/_stopAllDevicesIdle\(\{ skipButtplug = false \} = \{\}\)/);
+  });
+
+  it('buttplug-sync exposes the participation + mute APIs', () => {
+    const SYNC = read('renderer/js/buttplug-sync.js');
+    for (const api of ['setEdgeHoldParticipation', 'getEdgeHoldParticipation', 'beginEdgeMute', 'clearEdgeMute', 'isEdgeMuted']) {
+      expect(SYNC, `buttplug-sync.${api}`).toContain(`${api}(`);
+    }
+  });
+
+  it('the connection panel offers the toggle and persists the opt-out', () => {
+    const PANEL = read('renderer/components/connection-panel.js');
+    expect(PANEL).toContain('getEdgeHoldParticipation');
+    expect(PANEL).toContain('setEdgeHoldParticipation');
+    expect(PANEL).toContain('settings.edgeHold = false');
+    expect(PANEL).toContain('saved.edgeHold === false');
+    expect(EN.connection.buttplug.edgeHoldLabel).toBeTruthy();
+    expect(EN.connection.buttplug.edgeHoldHint).toBeTruthy();
+  });
+});

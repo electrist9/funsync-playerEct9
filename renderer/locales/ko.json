@@ -1865,6 +1865,8 @@
       "testTitle": "짧은 테스트 동작 전송",
       "modeHelp": "이 모드들은 무엇을 합니까?",
       "invert": "반전",
+      "edgeHoldLabel": "Z 정지",
+      "edgeHoldHint": "체크하면 Z 키 입력 중 이 기기도 정지합니다. 해제하면 Z 키를 누는 동안에도 스크립트대로 계속 동작합니다.",
       "rampUp": "램프업 (2초)",
       "rangeMin": "최소",
       "rangeMax": "최대",

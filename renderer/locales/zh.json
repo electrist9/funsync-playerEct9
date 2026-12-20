@@ -1865,6 +1865,8 @@
       "testTitle": "发送一次短暂的测试动作",
       "modeHelp": "这些模式有什么作用?",
       "invert": "反转",
+      "edgeHoldLabel": "Z 键停止",
+      "edgeHoldHint": "勾选后，按 Z 键时此设备也会停止；取消勾选可在按住 Z 键时继续按脚本运行。",
       "rampUp": "渐入 (2 秒)",
       "rangeMin": "最小",
       "rangeMax": "最大",

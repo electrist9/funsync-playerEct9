@@ -4152,8 +4152,14 @@ class App {
    * tiled finisher via HSSP and is stopped separately by the sequenced
    * releaseHandyFinisher (hsspStop) in onDeactivate's finish branch.
    */
-  _stopAllDevicesIdle() {
-    try { if (this.buttplugManager?.connected) this.buttplugManager.stopAll(); } catch { /* best-effort */ }
+  // `skipButtplug` is for Edge Hold's partial mode: when some buttplug
+  // devices opted out of the Z stop, their idle is done per-device
+  // (stopDevice on the muted ones only) and a blanket stopAll would
+  // wrongly zero the opted-out devices that must keep moving.
+  _stopAllDevicesIdle({ skipButtplug = false } = {}) {
+    if (!skipButtplug) {
+      try { if (this.buttplugManager?.connected) this.buttplugManager.stopAll(); } catch { /* best-effort */ }
+    }
     try { if (this.tcodeManager?.connected) this.tcodeManager.stop(); } catch { /* best-effort */ }
   }
 
@@ -4522,7 +4528,23 @@ class App {
     if (active) {
       this._edgeStoppedEngines = [];
       if (this.buttplugSync?._active) {
-        this.buttplugSync.stop(); this._edgeStoppedEngines.push('buttplug');
+        // Per-device Edge Hold participation (connection panel `edgeHold`
+        // opt-out). Default: every device participates → engine stop, the
+        // original all-stop behavior. When any device opted out, the engine
+        // must KEEP RUNNING to drive it, so only the participating devices
+        // are frozen: masked inside buttplugSync (every funscript send path
+        // skips them, like _featureOn) and idled once via stopDevice.
+        const muted = this.buttplugSync.beginEdgeMute();
+        const total = this.buttplugManager?.devices?.length ?? 0;
+        if (muted.length === total) {
+          this.buttplugSync.clearEdgeMute();
+          this.buttplugSync.stop(); this._edgeStoppedEngines.push('buttplug');
+        } else {
+          this._edgeStoppedEngines.push('buttplug-muted');
+          for (const idx of muted) {
+            try { this.buttplugManager?.stopDevice?.(idx); } catch { /* best-effort */ }
+          }
+        }
       }
       if (this.tcodeSync?._active) {
         this.tcodeSync.stop(); this._edgeStoppedEngines.push('tcode');
@@ -4541,10 +4563,17 @@ class App {
       // Devices to idle NOW — engine stop() alone leaves sustained outputs
       // (vibrate/rotate) holding their last value, the exact failure the
       // orgasm-switch release fixed on 2026-08-14.
-      this._stopAllDevicesIdle();
-      try { this.buttplugManager?.stopSustainedOutputs?.(); } catch { /* best-effort */ }
+      if (this._edgeStoppedEngines.includes('buttplug-muted')) {
+        // Partial mode: buttplug idling already happened per-device above;
+        // stopAll()/stopSustainedOutputs() would zero the opted-out devices.
+        this._stopAllDevicesIdle({ skipButtplug: true });
+      } else {
+        this._stopAllDevicesIdle();
+        try { this.buttplugManager?.stopSustainedOutputs?.(); } catch { /* best-effort */ }
+      }
     } else {
       if (this._edgeStoppedEngines?.includes('buttplug')) this.buttplugSync.start();
+      else if (this._edgeStoppedEngines?.includes('buttplug-muted')) this.buttplugSync.clearEdgeMute();
       if (this._edgeStoppedEngines?.includes('tcode')) this.tcodeSync.start();
       if (this._edgeStoppedEngines?.includes('autoblow')) this.autoblowSync.start();
       if (this._edgeStoppedEngines?.includes('handy') && !skipHandyResume) {

@@ -117,6 +117,17 @@ export class ButtplugSync {
     // Default (absent entry) = {min:0, max:100} = no-op.
     this._featureRangeMap = new Map();      // rescale windows
     this._featureCutoffMap = new Map();     // clamp windows
+    // Per-device Edge Hold (Z key) participation: deviceIndex → false means
+    // "this device keeps running while Z is held". Default (absent entry) =
+    // participates, i.e. Z stops it — the original all-stop behavior.
+    // Persisted as `edgeHold: false` in buttplug.deviceSettings by
+    // connection-panel, mirroring the "persist only non-default" rule.
+    this._edgeHoldMap = new Map();
+    // Transient mask of devices frozen by the CURRENT Edge Hold: set of
+    // deviceIndex. Every funscript send path skips these while it is
+    // non-empty; the engine itself keeps running so opted-out devices
+    // keep following the script. See beginEdgeMute / app.js _onEdgeHold.
+    this._edgeMuted = new Set();
 
     // Range Extender state. When enabled, narrow scripts (natural width
     // < threshold) get stretched to 0-100 BEFORE invert/range/safety in
@@ -751,6 +762,7 @@ export class ButtplugSync {
       this._rangeExtenderEnabled, RANGE_EXTENDER_THRESHOLD_PCT,
     );
     for (const dev of devices) {
+      if (this._edgeMuted.has(dev.index)) continue;
       if (!dev.canLinear) continue;
       if (!this._featureOn(dev, 'linear')) continue;
       const assigned = this._axisAssignmentMap.get(dev.index);
@@ -797,6 +809,7 @@ export class ButtplugSync {
     );
 
     for (const dev of devices) {
+      if (this._edgeMuted.has(dev.index)) continue;
       // Skip devices assigned to a specific axis — they're driven by _sendPendingAxisActions
       const assigned = this._axisAssignmentMap.get(dev.index);
       if (assigned && assigned !== 'L0') continue;
@@ -1000,6 +1013,7 @@ export class ButtplugSync {
 
     const devices = this.buttplug.devices;
     for (const dev of devices) {
+      if (this._edgeMuted.has(dev.index)) continue;
       // Skip devices assigned to non-default axes — they're driven by _sendPendingAxisActions
       const assigned = this._axisAssignmentMap.get(dev.index);
       if (assigned && assigned !== 'L0' && assigned !== 'V0') continue;
@@ -1098,6 +1112,7 @@ export class ButtplugSync {
 
       // Route to devices assigned to this axis
       for (const dev of devices) {
+        if (this._edgeMuted.has(dev.index)) continue;
         const assigned = this._axisAssignmentMap.get(dev.index);
         if (assigned !== tcode) continue;
 
@@ -1178,6 +1193,7 @@ export class ButtplugSync {
     );
 
     for (const dev of devices) {
+      if (this._edgeMuted.has(dev.index)) continue;
       const assigned = this._axisAssignmentMap.get(dev.index);
       if (assigned !== tcode) continue;
       if (!dev.canLinear) continue;
@@ -1388,6 +1404,51 @@ export class ButtplugSync {
   }
 
   /**
+   * Edge Hold (Z key) participation — per-device opt-out from the
+   * hold-to-stop behavior (user report 2026-12: "Z stops ALL devices,
+   * I want to choose which ones"). `participates === false` keeps this
+   * device following the script while Z is held. Default: participates.
+   * Only opt-outs are stored, mirroring the feature-selection rule that
+   * an absent entry means "default".
+   */
+  setEdgeHoldParticipation(deviceIndex, participates) {
+    if (participates === false) this._edgeHoldMap.set(deviceIndex, false);
+    else this._edgeHoldMap.delete(deviceIndex);
+  }
+
+  getEdgeHoldParticipation(deviceIndex) {
+    return this._edgeHoldMap.get(deviceIndex) !== false;
+  }
+
+  /**
+   * Freeze every buttplug device that participates in Edge Hold for the
+   * current hold. Returns the muted device indices; the caller (app.js
+   * _onEdgeHold) idles them once via manager.stopDevice and leaves the
+   * engine running, so opted-out devices keep receiving script commands.
+   * While the mask is set, all funscript send paths skip muted devices —
+   * like _featureOn, it is a send-skip only: no dirty-state resets, so
+   * resumed devices re-sync on their next send like feature re-enable
+   * already does.
+   */
+  beginEdgeMute() {
+    this._edgeMuted.clear();
+    const devices = this.buttplug?.devices || [];
+    for (const dev of devices) {
+      if (this.getEdgeHoldParticipation(dev.index)) this._edgeMuted.add(dev.index);
+    }
+    return [...this._edgeMuted];
+  }
+
+  /** Release the mask — muted devices resume on the next script send. */
+  clearEdgeMute() {
+    this._edgeMuted.clear();
+  }
+
+  isEdgeMuted(deviceIndex) {
+    return this._edgeMuted.has(deviceIndex);
+  }
+
+  /**
    * Set per-feature output limits (lower/upper clamp) for one device.
    * `feature` ∈ FEATURE_KEYS. Values outside [min,max] are PINNED to the
    * boundary (cutoff semantics); in-band values pass through untouched —
@@ -1477,6 +1538,8 @@ export class ButtplugSync {
     this._featureMap.delete(deviceIndex);
     this._featureRangeMap.delete(deviceIndex);
     this._featureCutoffMap.delete(deviceIndex);
+    this._edgeHoldMap.delete(deviceIndex);
+    this._edgeMuted.delete(deviceIndex);
   }
 
   setInterpolationMode(mode) {

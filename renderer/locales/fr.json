@@ -1865,6 +1865,8 @@
       "testTitle": "Envoyer un bref mouvement de test",
       "modeHelp": "À quoi servent ces modes ?",
       "invert": "Inverser",
+      "edgeHoldLabel": "Stop touche Z",
+      "edgeHoldHint": "Inclut cet appareil dans l'arrêt par la touche Z. Décochez pour qu'il suive le script tant que Z est maintenue.",
       "rampUp": "Rampe (2s)",
       "rangeMin": "Min",
       "rangeMax": "Max",

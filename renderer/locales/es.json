@@ -1865,6 +1865,8 @@
       "testTitle": "Enviar un breve movimiento de prueba",
       "modeHelp": "¿Qué hacen estos modos?",
       "invert": "Invertir",
+      "edgeHoldLabel": "Parada con Z",
+      "edgeHoldHint": "Incluye este dispositivo en la parada por tecla Z. Desactívalo para que siga el guion mientras se mantiene Z.",
       "rampUp": "Rampa (2s)",
       "rangeMin": "Mín",
       "rangeMax": "Máx",
