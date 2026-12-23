@@ -1574,9 +1574,10 @@ export class ConnectionPanel {
       const edgeLabel = document.createElement('label');
       edgeLabel.className = 'connection-panel__device-toggle connection-panel__vib-control';
       edgeLabel.title = t('connection.buttplug.edgeHoldHint');
-      const edgeCheck = document.createElement('input');
-      edgeCheck.type = 'checkbox';
-      edgeCheck.checked = this.buttplugSync?.getEdgeHoldParticipation?.(dev.index) !== false;
+    const edgeCheck = document.createElement('input');
+    edgeCheck.type = 'checkbox';
+    edgeCheck.dataset.edgeHoldToggle = '1';
+    edgeCheck.checked = this.buttplugSync?.getEdgeHoldParticipation?.(dev.index) !== false;
       edgeCheck.addEventListener('change', () => {
         if (this.buttplugSync) {
           this.buttplugSync.setEdgeHoldParticipation(dev.index, edgeCheck.checked);
@@ -1675,6 +1676,7 @@ export class ConnectionPanel {
       rangeMinSlider.max = '99';
       rangeMinSlider.className = 'connection-panel__safety-slider';
       rangeMinSlider.setAttribute('aria-label', t('connection.buttplug.rangeMinAria'));
+      rangeMinSlider.dataset.rangeMin = '1';
       const rangeMaxLabel = document.createElement('span');
       rangeMaxLabel.className = 'connection-panel__tcode-range-label';
       rangeMaxLabel.textContent = t('connection.buttplug.rangeMax');
@@ -1684,8 +1686,10 @@ export class ConnectionPanel {
       rangeMaxSlider.max = '100';
       rangeMaxSlider.className = 'connection-panel__safety-slider';
       rangeMaxSlider.setAttribute('aria-label', t('connection.buttplug.rangeMaxAria'));
+      rangeMaxSlider.dataset.rangeMax = '1';
       const rangeReadout = document.createElement('span');
       rangeReadout.className = 'connection-panel__safety-value';
+      rangeReadout.dataset.rangeReadout = '1';
 
       const currentRange = this.buttplugSync?.getDeviceRange(dev.index) || { min: 0, max: 100 };
       rangeMinSlider.value = String(currentRange.min);
@@ -1737,6 +1741,7 @@ export class ConnectionPanel {
       cutoffMinSlider.max = '99';
       cutoffMinSlider.className = 'connection-panel__safety-slider';
       cutoffMinSlider.setAttribute('aria-label', t('connection.buttplug.cutoffMinAria'));
+      cutoffMinSlider.dataset.cutoffMin = '1';
       const cutoffMaxLabel = document.createElement('span');
       cutoffMaxLabel.className = 'connection-panel__tcode-range-label';
       cutoffMaxLabel.textContent = t('connection.buttplug.cutoffMax');
@@ -1746,8 +1751,10 @@ export class ConnectionPanel {
       cutoffMaxSlider.max = '100';
       cutoffMaxSlider.className = 'connection-panel__safety-slider';
       cutoffMaxSlider.setAttribute('aria-label', t('connection.buttplug.cutoffMaxAria'));
+      cutoffMaxSlider.dataset.cutoffMax = '1';
       const cutoffReadout = document.createElement('span');
       cutoffReadout.className = 'connection-panel__safety-value';
+      cutoffReadout.dataset.cutoffReadout = '1';
 
       const currentCutoff = this.buttplugSync?.getDeviceCutoff(dev.index) || { min: 0, max: 100 };
       cutoffMinSlider.value = String(currentCutoff.min);
@@ -1794,6 +1801,7 @@ export class ConnectionPanel {
         maxLabel.textContent = t('connection.buttplug.safetyCap');
         const maxVal = document.createElement('span');
         maxVal.className = 'connection-panel__safety-value';
+        maxVal.dataset.capValue = '1';
         const currentMax = this.buttplugSync?.getMaxIntensity(dev.index) ?? 70;
         maxVal.textContent = `${currentMax}%`;
         if (currentMax >= 70) maxVal.classList.add('connection-panel__safety-value--warn');
@@ -1803,6 +1811,7 @@ export class ConnectionPanel {
         maxSlider.max = '100';
         maxSlider.value = String(currentMax);
         maxSlider.className = 'connection-panel__safety-slider';
+        maxSlider.dataset.capSlider = '1';
         // Soft visual warn at ≥ 70 % — was 80 %, but for a safety-critical
         // control the user should see the heightened-risk threshold well
         // before the hard confirm at 90 % (Shneiderman #5 prevent errors).
@@ -1841,6 +1850,7 @@ export class ConnectionPanel {
         rampLabel.className = 'connection-panel__device-toggle';
         const rampCheck = document.createElement('input');
         rampCheck.type = 'checkbox';
+        rampCheck.dataset.rampToggle = '1';
         rampCheck.checked = this.buttplugSync?.getRampUp(dev.index) ?? true;
         rampCheck.addEventListener('change', () => {
           if (this.buttplugSync) {
@@ -1974,6 +1984,7 @@ export class ConnectionPanel {
   _makeModeSelect(dev, type, title, defaultMode, getter, setter) {
     const modeSelect = document.createElement('select');
     modeSelect.className = 'connection-panel__device-select connection-panel__vib-control';
+    modeSelect.dataset.modeType = type;
     modeSelect.title = title;
     const modes = [
       { value: 'speed', label: t('connection.buttplug.modeSpeed') },
@@ -2080,22 +2091,74 @@ export class ConnectionPanel {
         settings.edgeHold = false;
       }
       if (Object.keys(settings).length > 0) {
-        // Key by index:name — stable across sessions (Intiface preserves device indices)
-        // Allows two identical devices to have separate settings
+        // Key by index:name — lets two identical devices keep separate
+        // settings. The index part is NOT trusted as stable on load: the
+        // buttplug stack numbers devices per scan session and the numbers
+        // drift between starts (see `_matchSavedSettings`).
         perDevice[`${dev.index}:${dev.name}`] = settings;
       }
     }
     this.settings.set('buttplug.deviceSettings', perDevice);
   }
 
+  /**
+   * Resolve saved per-device settings to the currently connected devices.
+   * Keys are `index:name` (plus legacy name-only keys). The buttplug stack
+   * numbers devices per scan session, so the index part drifts between
+   * restarts — a user with two JoyHub Vortex Tongues saved under "0:…"
+   * and "6:…" gets them back as 0 and 1, and the exact-key lookup lost
+   * every setting for the second device (user report 2026-12). Name
+   * decides the match; the index only disambiguates identical names:
+   * an exact index hit claims its entry first, leftovers pair up by
+   * saved-index order against device order.
+   * Returns Map<deviceIndex, settings>.
+   */
+  _matchSavedSettings(perDevice, devices) {
+    const byName = new Map();
+    for (const [key, val] of Object.entries(perDevice)) {
+      let name = key;
+      let savedIndex = null;
+      const colon = key.indexOf(':');
+      if (colon > 0 && /^\d+$/.test(key.slice(0, colon))) {
+        savedIndex = parseInt(key.slice(0, colon), 10);
+        name = key.slice(colon + 1);
+      }
+      if (!byName.has(name)) byName.set(name, []);
+      byName.get(name).push({ savedIndex, val, used: false });
+    }
+    const assigned = new Map();
+    // Pass 1: exact index matches claim their entry, so the positional
+    // pass below can never steal the one that still lines up.
+    for (const dev of devices) {
+      const hit = (byName.get(dev.name) || []).find((e) => e.savedIndex === dev.index && !e.used);
+      if (hit) {
+        hit.used = true;
+        assigned.set(dev.index, hit.val);
+      }
+    }
+    // Pass 2: remaining devices pair with remaining same-name entries in
+    // saved-index order (the only ordering a save wrote down).
+    for (const dev of devices) {
+      if (assigned.has(dev.index)) continue;
+      const rest = (byName.get(dev.name) || [])
+        .filter((e) => !e.used)
+        .sort((a, b) => (a.savedIndex ?? -1) - (b.savedIndex ?? -1));
+      if (rest.length > 0) {
+        rest[0].used = true;
+        assigned.set(dev.index, rest[0].val);
+      }
+    }
+    return assigned;
+  }
+
   _loadButtplugDeviceSettings() {
     if (!this.buttplug || !this.buttplugSync) return;
     const perDevice = this.settings.get('buttplug.deviceSettings') || {};
     const devices = this.buttplug.devices;
+    const assigned = this._matchSavedSettings(perDevice, devices);
 
     for (const dev of devices) {
-      // Try index:name key first (new format), fall back to name-only (backwards compat)
-      const saved = perDevice[`${dev.index}:${dev.name}`] || perDevice[dev.name];
+      const saved = assigned.get(dev.index);
       if (saved) {
         // Defensive: ignore stale CR-prefixed assignments that may have
         // been written before the save-side filter existed. Re-applying
@@ -2176,15 +2239,57 @@ export class ConnectionPanel {
       }
     }
 
-    // Update UI controls to match loaded settings
+    // Update UI controls to match loaded settings. Rows are BUILT from the
+    // engine before this load runs (first render the engine still holds
+    // defaults), so every control whose value load can change must be
+    // refreshed here — the gaps in the old block left the safety cap at
+    // 70% and Edge Hold checked despite saved values (2026-12 report).
     const rows = this._panel.querySelectorAll('.connection-panel__device-row');
     rows.forEach((row, i) => {
       if (i >= devices.length) return;
       const dev = devices[i];
       const invertCb = row.querySelector('.connection-panel__device-toggle input');
       if (invertCb) invertCb.checked = this.buttplugSync.isInverted(dev.index);
-      const modeSelect = row.querySelector('.connection-panel__device-select');
-      if (modeSelect) modeSelect.value = this.buttplugSync.getVibeMode(dev.index);
+      row.querySelectorAll('select[data-mode-type]').forEach((sel) => {
+        switch (sel.dataset.modeType) {
+          case 'vibrate': sel.value = this.buttplugSync.getVibeMode(dev.index); break;
+          case 'scalar': sel.value = this.buttplugSync.getScalarMode(dev.index); break;
+          case 'rotate': sel.value = this.buttplugSync.getRotateMode(dev.index); break;
+          case 'oscillate': sel.value = this.buttplugSync.getOscillateMode(dev.index); break;
+        }
+      });
+      const edgeCb = row.querySelector('input[data-edge-hold-toggle]');
+      if (edgeCb) edgeCb.checked = this.buttplugSync.getEdgeHoldParticipation(dev.index) !== false;
+      const rampCb = row.querySelector('input[data-ramp-toggle]');
+      if (rampCb) rampCb.checked = this.buttplugSync.getRampUp(dev.index) ?? true;
+      const capSlider = row.querySelector('input[data-cap-slider]');
+      if (capSlider) {
+        const v = this.buttplugSync.getMaxIntensity(dev.index) ?? 70;
+        capSlider.value = String(v);
+        const capVal = row.querySelector('span[data-cap-value]');
+        if (capVal) {
+          capVal.textContent = `${v}%`;
+          capVal.classList.toggle('connection-panel__safety-value--warn', v >= 70);
+        }
+      }
+      const rangeMin = row.querySelector('input[data-range-min]');
+      if (rangeMin) {
+        const r = this.buttplugSync.getDeviceRange(dev.index) || { min: 0, max: 100 };
+        rangeMin.value = String(r.min);
+        const rangeMax = row.querySelector('input[data-range-max]');
+        if (rangeMax) rangeMax.value = String(r.max);
+        const rangeReadout = row.querySelector('span[data-range-readout]');
+        if (rangeReadout) rangeReadout.textContent = `${r.min}-${r.max}%`;
+      }
+      const cutoffMin = row.querySelector('input[data-cutoff-min]');
+      if (cutoffMin) {
+        const c = this.buttplugSync.getDeviceCutoff(dev.index) || { min: 0, max: 100 };
+        cutoffMin.value = String(c.min);
+        const cutoffMax = row.querySelector('input[data-cutoff-max]');
+        if (cutoffMax) cutoffMax.value = String(c.max);
+        const cutoffReadout = row.querySelector('span[data-cutoff-readout]');
+        if (cutoffReadout) cutoffReadout.textContent = `${c.min}-${c.max}%`;
+      }
       row.querySelectorAll('.connection-panel__device-feature-row input[data-feature]')
         .forEach((cb) => {
           cb.checked = this.buttplugSync.getFeatureEnabled(dev.index, cb.dataset.feature);
