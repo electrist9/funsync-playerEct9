@@ -2252,7 +2252,7 @@ export class ConnectionPanel {
       if (invertCb) invertCb.checked = this.buttplugSync.isInverted(dev.index);
       row.querySelectorAll('select[data-mode-type]').forEach((sel) => {
         switch (sel.dataset.modeType) {
-          case 'vibrate': sel.value = this.buttplugSync.getVibeMode(dev.index); break;
+          case 'vibe': sel.value = this.buttplugSync.getVibeMode(dev.index); break;
           case 'scalar': sel.value = this.buttplugSync.getScalarMode(dev.index); break;
           case 'rotate': sel.value = this.buttplugSync.getRotateMode(dev.index); break;
           case 'oscillate': sel.value = this.buttplugSync.getOscillateMode(dev.index); break;

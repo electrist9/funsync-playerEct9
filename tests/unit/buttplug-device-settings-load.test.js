@@ -175,6 +175,27 @@ describe('connection-panel load/refresh wiring (source pins)', () => {
     expect(refresh).toContain('_updateFeatureChip');
   });
 
+  it('every mode select type built by the panel has a matching refresh case', () => {
+    // Regression (2026-12 report #3): the vibe select is built with type
+    // 'vibe' but the refresh switch only handled 'vibrate', so a saved
+    // vibration mode (e.g. JoyHub Vortex Tongue "position") never showed
+    // up after a device re-scan — both Tongue cards kept the default
+    // "speed" even though the engine had the saved mode applied.
+    const buildTypes = [...PANEL.matchAll(/_makeModeSelect\(dev, '(\w+)'/g)].map((m) => m[1]);
+    expect(new Set(buildTypes), 'vibe/rotate/oscillate/scalar built').toEqual(
+      new Set(['vibe', 'rotate', 'oscillate', 'scalar']),
+    );
+    const refresh = PANEL.slice(
+      PANEL.indexOf('// Update UI controls to match loaded settings'),
+      PANEL.indexOf('_showVibeModeHelp(anchorEl)'),
+    );
+    for (const type of buildTypes) {
+      const getter = `get${type[0].toUpperCase()}${type.slice(1)}Mode`;
+      const caseRe = new RegExp(`case '${type}':[^\\n]*${getter}\\(dev\\.index\\)`);
+      expect(refresh, `refresh case for '${type}' uses ${getter}()`).toMatch(caseRe);
+    }
+  });
+
   it('the controls carry the data attributes the refresh queries rely on', () => {
     for (const attr of [
       'dataset.modeType',
